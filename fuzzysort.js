@@ -75,9 +75,14 @@ export function highlight(result, open = '<b>', close = '</b>', threshold = .5) 
   for(let i = 0; i < indexes.length;) {
     let start = indexes[i++]
     let end = start + 1
-    while(indexes[i] === end) {
-      i++
-      end++
+    // Keep combining marks inside the highlighting of their base letter.
+    while(end < target.length) {
+      if(indexes[i] === end) {
+        i++
+        end++
+      } else if(target.charCodeAt(end) >= 0x300 && /\p{M}/u.test(target[end])) {
+        end++
+      } else break
     }
     let before = target.slice(lastIndex, start)
     let match = target.slice(start, end)

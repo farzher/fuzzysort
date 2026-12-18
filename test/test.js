@@ -431,6 +431,11 @@ async function tests() {
     assert(results[0] !== undefined, 'threshold high')
 
     assert(fuzzysort.single('soup time ifs', 'time for soup').highlight((m, i) => `*${m}(${i})*`).join('') === '*time(0)* *f(1)*or *soup(2)*', 'highlight callback')
+    var accented = fuzzysort.single('e', 'e\u0301tude')
+    assert(accented.highlight() === '<b>e\u0301</b>tude', 'highlight keeps combining marks with the base')
+    assert(accented.highlight(m => '[' + m + ']').join('') === '[e\u0301]tude', 'callback receives the accent')
+    var adjacent = fuzzysort.single('et', 'e\u0301tude')
+    assert(adjacent.highlight() === '<b>e\u0301t</b>ude', 'highlight merges adjacent accented matches')
     var allResult = fuzzysort.go('', ['unmatched target'])[0]
     assert(allResult.highlight(match => `*${match}*`).join('') === 'unmatched target', 'highlight callback preserves target without match indexes')
 
