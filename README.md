@@ -182,7 +182,7 @@ fuzzysort.highlight(result)
 - ~70% faster snapshot creation
 - Improved Unicode matching, scoring, and highlighting
 - Improved acronym matching: `xhr` matches `XMLHttpRequest`
-- Stronger preference for complete words: `new tab` prefers `Open New Tab` over `New Table`
+- Stronger preference for complete words: `tab` prefers `New Tab` over `Table`
 - Improved custom character remapping
 - Fixed nested searches and `scoreFn` errors corrupting results
 
