@@ -35,7 +35,7 @@ Browser:
 
 ```html
 <script type="module">
-  import fuzzysort from 'https://cdn.jsdelivr.net/npm/fuzzysort@4.0.2/fuzzysort.min.js'
+  import fuzzysort from 'https://cdn.jsdelivr.net/npm/fuzzysort@4.1.0/fuzzysort.min.js'
 </script>
 ```
 
@@ -154,12 +154,13 @@ fuzzysort.go('fast', targets, {key: 'filePrepared'})
 
 ### Character remapping
 
-Searches use NFKD normalization, strip diacritics, and remap common quote, dash, slash, ellipsis, and lookalike characters.
+Searches normalize Unicode, strip diacritics, and remap quotes, dashes, slashes, ellipses, and lookalike characters.
 
 Add or override mappings with `fuzzysort.remap()`:
 
 ```js
-fuzzysort.remap({',': '.'}) // 12,5 = 12.5
+fuzzysort.remap({'&': 'and'})
+fuzzysort.single('and', 'rock & roll').highlight() // 'rock <b>&</b> roll'
 ```
 
 
@@ -174,6 +175,13 @@ fuzzysort.highlight(result)
 
 
 ### Changelog
+
+#### v4.1.0
+- ~90% less memory usage
+- ~80% faster searches
+- ~70% faster snapshot creation
+- Improved Unicode matching, scoring, and highlighting
+- Improved acronym matching: `xhr` matches `XMLHttpRequest`
 
 #### v4.0.0
 - ESM instead of UMD

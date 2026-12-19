@@ -34,7 +34,8 @@ const testdata = Object.fromEntries(await Promise.all(
 ))
 
 const useMinified = isNode && process.argv[2] === 'min'
-const {default: fuzzysortApi} = await import(useMinified ? '../fuzzysort.min.js' : '../fuzzysort.js')
+const modulePath = useMinified ? '../fuzzysort.min.js' : '../fuzzysort.js'
+const {default: fuzzysortApi} = await import(modulePath)
 // Most regression tests predate the filtering defaults and need every match.
 const fuzzysort = {
   ...fuzzysortApi,
@@ -47,7 +48,6 @@ const fuzzysort = {
 const config = {
   fuzzyoptions: {limit: 100/*limit 100 for browser because our rendering code is too slow to render more..*/},
   benchtime: 250,
-  // benchtime: 1000,
 }
 
 // load testdata into prepared collections and objects
@@ -69,9 +69,8 @@ if(!isNode) Object.assign(globalThis, {fuzzysort, testdata, testdata_prepared})
 
 
 // main
-// main
-// main
 setTimeout(async function() {
+  testOrdering()
   await tests()
 
   if(assert.count==0/*no asserts were run*/) console.log('testing is disabled!')
@@ -102,6 +101,28 @@ async function tests() {
     assert(fuzzysortApi.go('sup', weakTargets, {key:'a', threshold:0, limit:0}).length === 1, 'default overrides')
   }
 
+  { // Byte offsets must widen without losing earlier or subsequent word starts.
+    const titles = [255, 256, 600].map(n => 'x'.repeat(n) + 'Zebra')
+    const packed = fuzzysort.snapshot(titles)
+    for(const query of ['z', 'ze']) {
+      const hits = fuzzysort.go(query, packed)
+      assert(hits.map(r => r.indexes[0]).join() === '255,256,600', 'snapshot word offsets: ' + query)
+    }
+    const long = fuzzysort.prepare('x'.repeat(32768) + 'Z')
+    for(let i = 0; i < 2; i++) assert(fuzzysort.single('z', long).indexes[0] === 32768, 'uncached long position')
+  }
+
+  { // A weak prefix may still matter to a later query or a scoring callback.
+    const titles = ['axbcd', 'a Bcd', 'ab cd']
+    const prepared = titles.map(title => fuzzysort.prepare(title))
+    fuzzysort.go('a', prepared) // Cache word starts before filtering gaps.
+    for(const targets of [prepared, fuzzysort.snapshot(titles)]) {
+      assert(fuzzysortApi.go('ab', targets).total === 2, 'skip weak gaps, keep strict and contiguous hits')
+      assert(fuzzysort.go('abc', targets).total === 3, 'relaxed threshold after prefix')
+      assert(fuzzysortApi.go('ab', targets, {scoreFn: () => 1}).total === 3, 'scoreFn sees weak gaps')
+    }
+  }
+
   { // prepared targets can be prepared again or captured in a snapshot
     var preparedTarget = fuzzysortApi.prepare('prepared target')
     var preparedAgain = fuzzysortApi.prepare(preparedTarget)
@@ -127,33 +148,9 @@ async function tests() {
     assert(diff < 16, 'Exponential backtracking is taking too long')
   }
 
-  { // sorting
-    testSorting1('adio', 'Audio.h', 'AsyncTaskDownloadImage.h')
-    testSorting1('note', 'node/noTe', 'not one that evening')
-
-    var substringBoundaryResults = fuzzysort.go('your mom', [
-      'Seize your moment.',
-      'Your mom goes to college.',
-    ])
-    assert(substringBoundaryResults[0].target === 'Your mom goes to college.', 'substring ending at word boundary')
-    assert(fuzzysort.single('foo', 'x foo! end').score > fuzzysort.single('foo', 'x food end').score, 'substring ending before punctuation')
-    assert(fuzzysort.single('ab', 'x abC').score > fuzzysort.single('ab', 'x abc').score, 'substring ending at camel-case boundary')
-
-    // https://github.com/home-assistant/frontend/discussions/12590#discussioncomment-2694018
-    testSorting1('er.life360', 'device-tracker.life360_iphone_6', 'sendor.battery_life360_iphone_6')
-  }
-
   { // spaces destroy the score even when it's an exact substring https://github.com/farzher/fuzzysort/issues/99
     assert(fuzzysort.single('this is exactly the same search and target', 'this is exactly the same search and target').score == 1)
     test('The Amazing Spider-Man', 'The Amazing Spider-Man', 'The Amazing Spider', 'The Amazing', 'The')
-  }
-
-  { // order should matter when using spaces
-    testSorting1('c man', 'CheatManager.h', 'ManageCheats.h');
-    testSorting1('man c', 'ManageCheats.h', 'CheatManager.h');
-
-    testSorting1('man c', 'ThisManagesStuff.c', 'ThisCheatsStuff.m');
-    testSorting1('c man', 'ThisCheatsStuff.man', 'ThisManagesStuff.c');
   }
 
   { // object cache overwriting your results
@@ -236,6 +233,131 @@ async function tests() {
     assert(results[0] && results[0].highlight('*', '*') === "Änni *ÄÄsma*", "Änni *ÄÄsma*")
   }
 
+  { // Normalize for ranking, then highlight in the original target (#159).
+    const text = 'e\u0301tude'
+    const accent = fuzzysort.single('e', text)
+    assert(accent.highlight() === '<b>e\u0301</b>tude', 'highlight includes the combining accent')
+    assert(accent.highlight(m => '[' + m + ']').join('') === '[e\u0301]tude', 'callback receives the accent')
+    assert(fuzzysort.single('é', text).highlight() === accent.highlight(), 'precomposed query matches decomposed target')
+    for(const target of ['étude', 'etude', text]) {
+      assert(fuzzysort.single('e\u0301', target).score === accent.score, 'decomposed query folds equally')
+    }
+    for(const query of ['t', 'et', 'e t', 't e']) {
+      assert(fuzzysort.single(query, text).score === fuzzysort.single(query, 'étude').score, 'accent is not a word boundary: ' + query)
+    }
+    const adjacent = fuzzysort.single('et', fuzzysort.prepare(text))
+    assert(adjacent.indexes.join() === '0,2', 'prepared indexes refer to the original string')
+    assert(adjacent.highlight() === '<b>e\u0301t</b>ude', 'merge adjacent accented matches')
+    assert(fuzzysort.single('ab', 'a\u0301\u0302b').indexes.join() === '0,3', 'multiple skipped marks')
+    assert(!fuzzysort.single('\u0301', text), 'ignored-only query has no match')
+
+    const snap = fuzzysort.snapshot([text])
+    const options = {limit:1}
+    for(const query of ['\u0301', 'e', 'e\u0301', 'e\u0301t', 'é', 'et']) {
+      const hits = fuzzysort.go(query, snap, options)
+      assert(hits.total === (query === '\u0301' ? 0 : 1), 'normalized snapshot prefix: ' + query)
+    }
+    const cached = fuzzysort.go('et', snap, options)[0]
+    cached.indexes = [2]
+    assert(cached.highlight() === 'e\u0301<b>t</b>ude', 'assigned indexes already refer to original text')
+    assert(fuzzysort.go('et', snap, options)[0].indexes.join() === '0,2', 'history keeps normalized indexes isolated')
+    const scored = fuzzysort.go('et', snap, {scoreFn:r => {
+      assert(r.indexes.join() === '0,2' && r.highlight() === adjacent.highlight(), 'scoreFn sees original positions')
+      return r.score
+    }})
+    assert(scored.length === 1, 'score callback keeps accented result')
+    const keys = fuzzysort.snapshot([{a:text, b:'😀'}], {keys:['a','b']})
+    const split = fuzzysort.go('e\u0301t 😀', keys)[0]
+    assert(split[0].indexes.join() === '0,2' && split[1].indexes.join() === '0,1', 'split keys use original offsets')
+  }
+
+  { // Never match surrogate halves independently, even in strict matches.
+    assert(!fuzzysort.single('😀', '😁🈀'), 'unrelated surrogate pairs')
+    assert(!fuzzysort.single('🤧', '🧑‍🔧'), 'unrelated compound emoji')
+    assert(!fuzzysort.single('\ud83d', '😀') && !fuzzysort.single('\ude00', '😀'), 'reject lone surrogate queries')
+    const targets = ['😁🈀', '😁🈀a😀 a']
+    for(const input of [targets, fuzzysort.snapshot(targets)]) {
+      const hits = fuzzysortApi.go('😀', input)
+      assert(hits.total === 1 && hits[0].indexes.join() === '5,6', 'find the whole emoji')
+      const strict = fuzzysortApi.go('😀a', input)[0]
+      assert(strict && strict.highlight() === '😁🈀a<b>😀</b> <b>a</b>', 'valid later strict match passes default threshold')
+    }
+    assert(fuzzysort.single('❤️', '❤').score === 1, 'presentation selector does not affect ranking')
+    assert(fuzzysort.single('❤', '❤️').highlight() === '<b>❤️</b>', 'highlight the presentation selector')
+    assert(fuzzysort.single('a', '❤\ufe0ea').indexes[0] === 2, 'text selector offsets')
+    assert(fuzzysort.single('👍', '👍🏽').highlight() === '<b>👍🏽</b>', 'highlight skin tone with base')
+    assert(fuzzysort.single('👍a', '👍🏽a').highlight(m => '[' + m + ']').join('') === '[👍🏽a]', 'merge past modifier in callback')
+  }
+
+  { // Canonical composition, letter expansions and case folding work both ways.
+    for(const [a, b] of [
+      ['Straße', 'STRASSE'], ['ẞ', 'ss'], ['ﬁ', 'fi'], ['ﬃ', 'ffi'], ['Æ', 'ae'], ['œ', 'OE'],
+      ['ΟΣ', 'οσ'], ['ς', 'σ'], ['ガ', 'カ\u3099'], ['각', '각'], ['각', '각'], ['क़', 'क़'],
+    ]) {
+      for(const [query, text] of [[a, b], [b, a]]) {
+        const hit = fuzzysort.single(query, fuzzysort.prepare(text))
+        assert(hit?.score === 1 && hit.highlight() === `<b>${text}</b>`, 'equivalent', query, text)
+        const suffix = fuzzysort.single('!', text + '!')
+        assert(suffix.indexes.join() === String(text.length), 'original suffix offset', text)
+      }
+    }
+    for(const [query, text] of [['カ','ガ'], ['ガ','カ'], ['का','क'], ['שׁ','ש'], ['tm','™'], ['kg','㎏']]) {
+      assert(!fuzzysort.single(query, text), 'preserve meaningful distinctions', query, text)
+    }
+    for(const [query, text, indexes, marked] of [
+      ['ss', 'ße', '0', '[ß]e'], ['e', 'ße', '1', 'ß[e]'], ['i', 'ﬁle', '0', '[ﬁ]le'],
+      ['sse', 'ße', '0,1', '[ße]'], ['e', 'ß\ufe0fe', '2', 'ß\ufe0f[e]'],
+      ['각x', '각x', '0,3', '[각x]'], ['👍', 'ß👍🏾', '1,2', 'ß[👍🏾]'],
+    ]) {
+      for(const input of [[text], fuzzysort.snapshot([text])]) {
+        const hit = fuzzysort.go(query, input)[0]
+        assert(hit.indexes.join() === indexes, 'project indexes', text, query)
+        assert(hit.highlight(m => '[' + m + ']').join('') === marked, 'project highlight', text, query)
+      }
+    }
+    const split = fuzzysort.snapshot([{a:'ße', b:'각'}], {keys:['a','b']})
+    const hit = fuzzysort.go('ss 각', split, {limit:1})[0]
+    assert(hit[0].indexes.join() === '0' && hit[1].highlight() === '<b>각</b>', 'split keys project independently')
+    hit[0].indexes = [1]
+    assert(hit[0].highlight() === 'ß<b>e</b>', 'manual indexes bypass projection')
+    assert(fuzzysort.go('ss 각', split, {limit:1})[0][0].highlight() === '<b>ß</b>e', 'snapshot history preserves projection')
+
+    const snapshot = fuzzysort.snapshot(['abc', 'カ\u3099', 'οσα', 'Straße'])
+    for(const query of ['a\tb', 'a\tb c', 'カ', 'カ\u3099', 'ος', 'οσα', 'stras', 'straße']) {
+      assert(fuzzysort.go(query, snapshot).total === (query === 'a\tb' || query === 'カ' ? 0 : 1), 'normalized prefix', query)
+    }
+    const long = 'ß'.repeat(32768) + ' Z'
+    const raw = fuzzysort.single('z', long)
+    const packed = fuzzysort.go('z', fuzzysort.snapshot([long]))[0]
+    assert(packed.score === raw.score && packed.indexes.join() === '32769', 'normalized length controls Uint16 fallback')
+  }
+
+  { // Isolate custom mappings from subsequent tests and benchmarks.
+    const {default: custom} = await import(modulePath + '?remap')
+    custom.remap({'ß':'ss', '☃':'ss', '!':'', '😀':'q', 'x':'y', 'y':'z', ']':'x y', 'L':'ll'})
+    assert(custom.single('e', 'ße').highlight() === 'ß<b>e</b>', 'length-changing custom mapping')
+    assert(custom.single('e', '!e').indexes.join() === '1', 'custom deletion')
+    assert(custom.single('s', '☃!e').highlight() === '<b>☃</b>!e', 'equal length can hide edits')
+    assert(custom.single('q', '😀').indexes.join() === '0,1', 'astral custom mapping')
+    assert(custom.single('x a', 'x.a') && !custom.single('x a', 'y.a'), 'map terms exactly once')
+    assert(custom.single(']', ']').indexes.join() === '0', 'escape ASCII keys and project spaced replacements')
+    assert(custom.single('ll', 'L').indexes.join() === '0', 'ASCII mapping keys survive minification')
+    const prepared = custom.prepare('☃e')
+    const deferred = custom.snapshot(['☃e'])
+    let retained
+    custom.go('e', [prepared], {scoreFn:r => {
+      retained = r
+      assert(r.indexes.join() === '1', 'score callback sees projected indexes')
+      return 0
+    }})
+    custom.remap({'☃':'x'})
+    assert(!custom.single('ss', '☃e'), 'new raw targets pick up the override')
+    for(const hit of [retained, custom.single('e', prepared), custom.go('e', deferred)[0]]) {
+      assert(hit.highlight() === '☃<b>e</b>', 'old results and targets keep their mapping generation')
+    }
+    assert(custom.go('ss', deferred)[0].highlight() === '<b>☃</b>e', 'deferred preparation uses the original rules')
+  }
+
   { // remap diacritics / accents / ligatures
     var targets = ['Café Society']
     var results = fuzzysort.go('cafe', targets)
@@ -267,6 +389,31 @@ async function tests() {
 
     // Normalized leading whitespace must be trimmed before snapshot candidate narrowing.
     // Otherwise typing "˚" first narrows the next "˚t" search to zero candidates.
+    // A cached limited search must not leak mutations or cross scoring options.
+    const letters = ['e', 'bee', 'deep', 'cheese', 'elsewhere', 'Edge', 'Éclair']
+    const letterSnapshot = fuzzysort.snapshot(letters)
+    const limited = {limit:1, threshold:0}
+    const initial = fuzzysort.go('e', letterSnapshot, limited)
+    assert(initial.total === letters.length, 'length pruning counts weak matches')
+    initial[0].indexes = [99]
+    const repeated = fuzzysort.go('e', letterSnapshot, limited)
+    assert(repeated[0].indexes[0] === 0, 'cached indexes isolated from returned results')
+    assert(fuzzysort.go('e', letterSnapshot, {...limited, threshold:1}).total === 1, 'threshold changes invalidate cached totals')
+    assert(fuzzysort.go('e', letterSnapshot, {...limited, limit:3}).length === 3, 'limit changes invalidate cached results')
+    assert(fuzzysort.go('e', letterSnapshot, {...limited, scoreFn:r => r.target === 'bee' ? 1 : 0})[0].target === 'bee', 'score function bypasses history')
+    assert(fuzzysort.go('el', letterSnapshot, limited).total === 2, 'pruned rows remain candidates for extensions')
+    for(const targets of [letters, letterSnapshot]) {
+      const all = fuzzysort.go('e', targets)
+      assert(all.every(r => r.indexes.length === 1), 'unlimited search restores skipped indexes')
+      assert(fuzzysortApi.go('e', targets, {limit:1}).total === fuzzysortApi.go('e', letters, {limit:0}).length, 'default threshold counts only eligible rows')
+    }
+
+    // Rounding the length penalty differently can break a tie at the limit.
+    const tied = [{a:'.b', b:'b..........'}, {a:'..b', b:'b..'}]
+    const tiedSnapshot = fuzzysort.snapshot(tied, {keys:['a', 'b']})
+    const first = fuzzysort.go('b', tied, {...limited, keys:['a', 'b']})[0]
+    assert(fuzzysort.go('b', tiedSnapshot, limited)[0].obj === first.obj, 'snapshot preserves single-letter ties across keys')
+
     var normalizedWhitespaceSnapshot = fuzzysort.snapshot(['team'])
     assert(fuzzysort.go('˚', normalizedWhitespaceSnapshot).length === 0, 'normalized whitespace query has no results')
     assert(fuzzysort.go('˚t', normalizedWhitespaceSnapshot).length === 1, 'normalized leading whitespace does not hide snapshot results')
@@ -505,6 +652,15 @@ async function tests() {
     assert(prepareCalls === 0, 'large prepare returns before doing background work')
     assert(fuzzysort.go('item 100', lazyPrepared)[0].obj === lazyObjects[100], 'go finishes pending preparation')
     assert(prepareCalls === lazyObjects.length, 'go finishes every pending target')
+
+    // Wait for the getters before calling go(), which would finish the work itself.
+    let backgroundCalls = 0
+    const background = fuzzysort.snapshot(lazyObjects, {key: obj => { backgroundCalls++; return obj.name }})
+    assert(backgroundCalls === 0, 'snapshot defers preparation')
+    for(let i = 0; i < 100 && backgroundCalls < lazyObjects.length; i++)
+      await new Promise(resolve => setTimeout(resolve, 10))
+    assert(backgroundCalls === lazyObjects.length, 'background preparation visits every target')
+    assert(fuzzysort.go('item 100', background)[0].obj === lazyObjects[100], 'search after background preparation')
 
     // Prefer a later word beginning over an earlier mid-word character. Every
     // letter in a prepared collection has an independent precomputed entry.
@@ -783,6 +939,43 @@ async function tests() {
     })
     assert(scoreFnCalls === 2 && preparedScoreResults[0].obj.rank === 3, 'prepared keys scoreFn')
 
+    // Check byte-table overflow, inserted word boundaries and scratch indexes.
+    var phrases = ['a'.repeat(254) + 'B', 'a.b', 'ab c', 'bab', 'a.'.repeat(25) + 'bc', 'a b c']
+    var phraseSnapshot = fuzzysort.snapshot(phrases)
+    for(const query of ['b', 'a b', 'b a', 'a b c', 'ab c', 'a  b', 'b']) {
+      const describe = rows => [rows.total, rows.map(r => [r.target, r.score, r.indexes])]
+      const expected = describe(fuzzysort.go(query, phrases, {limit:3}))
+      const actual = describe(fuzzysort.go(query, phraseSnapshot, {limit:3}))
+      assert(JSON.stringify(actual) === JSON.stringify(expected), 'snapshot phrase parity', query)
+    }
+    var splits = fuzzysort.snapshot(['prefix', 'abcdef', 'ab cd ef', 'abc def', 'def abc'])
+    for(const query of ['ab cd ef', 'ab cd', 'cd ef', 'ef ab', 'ab cd ef']) {
+      const options = {threshold:0}
+      const actual = fuzzysort.go(query, splits, options)
+      for(const r of actual) {
+        const expected = fuzzysort.single(query, r.target)
+        assert(r.score === expected.score && r.highlight() === expected.highlight(), 'word splits stay local to each phrase', query)
+      }
+    }
+    var nested = fuzzysort.snapshot(['a', 'ab', 'ax', 'z', 'zz', 'zzz'])
+    var nestedResults = fuzzysort.go('a', nested, {scoreFn(r) {
+      if(r.target === 'a') assert(fuzzysort.go('z', nested).total === 3, 'nested callback search')
+      return 1
+    }})
+    assert(nestedResults.total === 3 && nestedResults.every(r => r.target.startsWith('a')), 'nested search preserves outer rows')
+    assert(fuzzysort.go('ab', nested).total === 1, 'nested search preserves prefix hits')
+    var missing = fuzzysort.snapshot([{name:'abc'}], {keys:['name','unknown']})
+    for(const query of ['', 'a', 'ab', 'a']) {
+      const absent = fuzzysort.go(query, missing)[0][1]
+      assert(absent.indexes.length === 0, 'unmatched keys own their indexes')
+      absent.indexes = [1]
+    }
+    var mutable = Array.from({length:512}, () => ({name:'abc'}))
+    assert(fuzzysort.go('abc', mutable, {key:'name', limit:2}).total === 512, 'duplicate values counted')
+    mutable[1].name = 'xyz'
+    mutable.reverse()
+    assert(fuzzysort.go('xyz', mutable, {key:'name'})[0].obj === mutable[510], 'positional cache checks current key value')
+
     var unread = fuzzysort.go('render', ['PreRender/render target'], {limit:1})[0]
     var rawScore = unread._score
     var rawIndexes = unread._indexes
@@ -808,27 +1001,181 @@ async function tests() {
 // helper function nonsense
 function assert(b, ...m) {
   if(!b) {
-    console.error(/* assert.count,  */'ASSERTION FAILED!', ...m)
+    console.error('ASSERTION FAILED!', ...m)
     assert.failed = true
-  } else {
-    // console.log(assert.count, 'test passed')
   }
 
   assert.count += 1
 }
 assert.count = 0
 
+// List candidates best first. Use testSorting1 when only the winner matters.
 function testSorting(search, ...targets) {
-  var results = fuzzysort.go(search, targets)
-  results.map(r => r.target)
-  for(var i=0; i<results.length; i++) {
-    var sameorder = results[i] === targets[i]
-    assert(sameorder, search)
-  }
+  checkOrder(search, targets, targets.length)
 }
 function testSorting1(search, ...targets) {
-  var results = fuzzysort.go(search, targets)
-  assert(results[0].target===targets[0], search)
+  checkOrder(search, targets, 1)
+}
+function checkOrder(search, targets, count) {
+  // A tie or a sort that just preserves input order shouldn't pass.
+  const expected = targets.slice(0, count)
+  for(const input of [targets.slice().reverse(), targets]) {
+    const results = fuzzysort.go(search, input)
+    const ok = results.length === targets.length && expected.every((target, i) =>
+      results[i].target === target && (!results[i+1] || results[i].score > results[i+1].score))
+    assert(ok, 'ranking', JSON.stringify(search), 'expected', expected, 'from', input,
+      'got', results.map(r => [r.target, r.score]))
+    if(!ok) break
+  }
+}
+
+function testOrdering() {
+  { // Unicode word starts and continuations
+    testSorting('β', 'βα', 'α β', 'αβ')
+    for(const [query, text, indexes] of [
+      ['β', 'αβ β', '3'], ['е', 'перед елкой', '6'], ['δσ', 'ΔΤΠΣerver', '0,3'],
+      ['b', 'a中b b', '4'], ['b', 'a١b b', '4'], ['b', 'aिb b', '4'], ['b', 'a𐐨b b', '5'],
+      ['語', '実践日本語入門', '4'],
+    ]) {
+      for(const input of [[text], fuzzysort.snapshot([text])]) {
+        assert(fuzzysortApi.go(query, input)[0]?.indexes.join() === indexes, 'Unicode word start', query, text)
+      }
+    }
+  }
+
+  { // Regressions
+    testNomatch('AsyncTaskDownloadImage.h', 'adio')
+    testSorting('adio', 'AudioDeviceIO.h', 'Audio.h')
+    testSorting1('note', 'node/noTe', 'not one that evening')
+
+    var substringBoundaryResults = fuzzysort.go('your mom', [
+      'Seize your moment.',
+      'Your mom goes to college.',
+    ])
+    assert(substringBoundaryResults[0].target === 'Your mom goes to college.', 'substring ending at word boundary')
+    assert(fuzzysort.single('foo', 'x foo! end').score > fuzzysort.single('foo', 'x food end').score, 'substring ending before punctuation')
+    assert(fuzzysort.single('ab', 'x abC').score > fuzzysort.single('ab', 'x abc').score, 'substring ending at camel-case boundary')
+
+    // https://github.com/home-assistant/frontend/discussions/12590#discussioncomment-2694018
+    testSorting1('er.life360', 'device-tracker.life360_iphone_6', 'sendor.battery_life360_iphone_6')
+  }
+
+  { // order should matter when using spaces
+    testSorting1('c man', 'CheatManager.h', 'ManageCheats.h');
+    testSorting1('man c', 'ManageCheats.h', 'CheatManager.h');
+
+    testNomatch('ThisCheatsStuff.m', 'man c')
+    testSorting('man c', 'ThisManagesStuff.c', 'ThisCheatsStuff.man')
+    testSorting1('c man', 'ThisCheatsStuff.man', 'ThisManagesStuff.c');
+  }
+
+  { // Prefer jumps to word starts over shorter matches with mid-word gaps.
+    testSorting('prnt', 'Project Release Notes Template', 'Print')
+    testSorting('rdme', 'RemoteDataModelEditor', 'README.md')
+    testSorting('dwn', 'Dashboard Widget Names', 'Download')
+    testSorting('cpjs', 'CommandPalette.js', 'components/pages/jobs.spec.ts', 'copy.json')
+    testSorting('usjs', 'UserSettings.js', 'utils.js')
+
+    // Ranking alone wouldn't catch the default threshold hiding the file.
+    const files = fuzzysortApi.go('cpjs', ['copy.json', 'CommandPalette.js'])
+    assert(files[0]?.target === 'CommandPalette.js', 'cpjs finds CommandPalette.js with default options')
+  }
+
+  { // Command palette: exact label, complete token, prefix, then partial word
+    testSorting('save', 'Save', 'Save As', 'Savepoint', 'Autosave')
+    testSorting('git', 'Git', 'Git: Pull', 'GitHub Pull Requests', 'Digital Signature')
+    testSorting('tab', 'New Tab', 'New Table')
+    testSorting('log', 'Log Out', 'Login')
+    testSorting('edit', 'Edit File', 'Editor')
+    testSorting('ip', 'IP Address', 'iPad')
+
+    // A whole word buried in a long label shouldn't displace a short prefix.
+    testSorting('edit', 'Editor', 'Preferences: Edit Keyboard Shortcuts')
+    testSorting('auth', 'author.ts', 'packages/client/src/auth.ts')
+
+    // With only one slot, the early prefix must not prune the better match.
+    const best = fuzzysort.go('ip', ['iPad', 'IP Address'], {limit:1})
+    assert(best[0]?.target === 'IP Address', 'word boundary bonus with limit:1')
+    testSorting('open', 'Open File', 'Reopen File')
+    testSorting('copy', 'Copy Path', 'Copy Relative Path', 'Make a Copy of This File')
+    testSorting('f', 'Files', 'New File', 'Preferences')
+    testSorting1('fmt', 'Find Matching Tag', 'Format Document', 'File Management Tools')
+  }
+
+  { // Go to symbol: initials and typed chunks should land on boundaries
+    testSorting('guc', 'getUserConfig', 'getCurrentUserConfig', 'getUserAccount')
+    testSorting('gu', 'getUser', 'getCurrentUser', 'getCurrentLoggedInUser')
+    testSorting('getid', 'getId', 'getUserId', 'getCurrentUserId')
+    testSorting('btn', 'btn', 'btn_primary', 'button')
+    testSorting('usr', 'usr', 'user', 'unsubscriber')
+    testSorting('cfg', 'config', 'configuration')
+    testSorting('http', 'HTTP', 'httpClient', 'XMLHttpRequest')
+    testSorting('api', 'APIPage.cs', 'PreWindowsApi.h')
+    for(const [query, name, indexes] of [['xhr','XMLHttpRequest','0,3,7'], ['hs','HTTPServer','0,4'], ['ua','URLAddress','0,3']]) {
+      for(const targets of [[name], fuzzysortApi.snapshot([name])]) {
+        const hit = fuzzysortApi.go(query, targets)[0]
+        assert(hit?.indexes.join() === indexes, 'initials after an acronym at the default threshold', name)
+      }
+    }
+    testSorting1('fb', 'FooBar', 'Foobar', 'Feedback', 'FileBrowserSettings')
+    testSorting1('rts', 'render_target_size', 'renderer_texture_settings', 'reports')
+  }
+
+  { // Quick open: repeated fragments, extensions and deep paths
+    testSorting('index', 'index.ts', 'src/index.ts', 'src/components/index.ts')
+    testSorting('app.ts', 'app.ts', 'app.tsx', 'app.test.ts')
+    testSorting('app', 'App.tsx', 'App.test.tsx', 'src/components/App.test.tsx')
+    testSorting('auth', 'src/auth.ts', 'src/author.ts', 'src/oauth.ts')
+    testSorting('readme', 'README.md', 'docs/README.md', 'docs/guides/README.md')
+    testSorting('util', 'src/util.js', 'src/utils.js', 'src/futility.js')
+    testSorting('test.js', 'test.js', 'src/test.js', 'src/contest.js')
+    testSorting1('user.ts', 'src/models/user.ts', 'src/user.test.ts', 'src/superuser.ts')
+    testSorting1('settings', 'src/settings.json', 'src/resettings.json', 'src/settings/settings.json')
+    testSorting('auth', 'src/lib/auth.ts', 'author.ts', 'oauth.ts')
+  }
+
+  { // Multi-term queries: phrase, proximity and direction
+    testSorting('new file', 'New File', 'New File Window', 'New Empty File', 'File New')
+    testSorting('dark mode', 'Dark Mode', 'Enable Dark Mode', 'Enable Dark Color Mode')
+    testSorting('new tab', 'Open New Tab', 'New Table')
+    testSorting('open tab', 'Open Tab', 'Open New Tab', 'Tab Open')
+    testSorting('user set', 'User Settings', 'User Profile Settings', 'Settings for User')
+    testSorting('set user', 'Settings for User', 'User Settings')
+    testSorting('git log', 'Git Log', 'Git: Show Log', 'Git: Show Commit History Log')
+    testSorting('a b', 'A B', 'A to B', 'B to A')
+    testSorting('src app', 'src/app.ts', 'src/components/app.ts', 'app/src.ts')
+    testSorting('react dom', 'react-dom', 'react-native-dom')
+    testSorting('git com', 'Git: Commit', 'GitHub: Compare Changes')
+    testSorting1('new york', 'New York City', 'Newark, York County', 'York New Town')
+  }
+
+  { // Contacts, titles and product pickers
+    testSorting('ann', 'Ann', 'Ann Smith', 'Anna Smith', 'Joanne Smith')
+    testSorting('js', 'Jane Smith', 'Jane Elizabeth Smith', 'James')
+    testSorting('jose', 'José', 'José Silva', 'Joseph Silva')
+    testSorting('j sm', 'John Smith', 'John David Smith', 'Smith, John')
+    testSorting('cafe', 'Café', 'Café Noir', 'Cafeteria')
+    testSorting('poke', 'Pokémon', 'Slowpoke')
+    testSorting('portal', 'Portal', 'Portal 2', 'Portal Knights')
+    testSorting('code', 'VS Code', 'Codec')
+    testSorting1('star', 'Star Wars', 'Stardew Valley', 'Gaming All-Stars')
+    testSorting('pro', 'MacBook Pro', 'MacBook Processor')
+    testSorting('x1', 'X1', 'X1 Carbon', 'ThinkPad X1 Carbon')
+    testSorting('v2', 'v2', 'API v2', 'API v20')
+    testSorting('ps5', 'PS5', 'PS5 Controller', 'PlayStation 5')
+    testSorting('iphone 15', 'iPhone 15', 'iPhone 15 Pro', 'iPhone 11 5G')
+  }
+
+  { // Contiguous runs vs scattered letters, including misleading early hits
+    testSorting('map', 'Map', 'Road Map', 'Road Mapping', 'Bitmap')
+    testSorting('node', 'Node.js', 'Download Node.js', 'Download Notes and Demos')
+    testSorting('port', 'Import Port', 'Import Part')
+    testSorting('react', 'React', 'React Router', 'Create React App', 'Redact')
+    testSorting('mail', 'Mail', 'Mail Settings', 'Email Settings')
+    testSorting('doc', 'API Docs', 'API Documentation', 'Undocumented')
+    testSorting('rdme', 'README', 'ReadMessage', 'randomize')
+    testSorting('fb', 'FooBar', 'FooBigBar', 'Foobar')
+  }
 }
 function test(target, ...searches) {
   var last_score = Infinity
@@ -975,12 +1322,29 @@ async function benchmarks() {
 
   // Steam is large enough to expose first-keystroke costs which are difficult to
   // see in the smaller UE4 set. Setup remains outside the measured interval.
-  benchCold('snapshot all Steam targets', function() {
+  const syncMs = benchCold('snapshot all Steam targets', function() {
     return steamRaw
   }, function(targets) {
     var prepared = fuzzysort.snapshot(targets)
     fuzzysort.go('', prepared, {limit:1})
   }, {samplecount:15})
+  // Wait for background completion without go() forcing a synchronous build.
+  if(!useMinified) { // _done and _error are mangled in the minified build.
+    const samples = []
+    for(let i = 0; i < 5; i++) {
+      const start = getms()
+      const snapshot = fuzzysort.snapshot(steamRaw)
+      while(!snapshot._done) {
+        if(getms() - start > 30000) throw new Error('Background snapshot stalled')
+        await new Promise(resolve => setTimeout(resolve, 1))
+      }
+      if(snapshot._error) throw snapshot._error
+      samples.push(getms() - start)
+    }
+    const asyncMs = samples.sort((a,b) => a-b)[2]
+    console.log(`async snapshot all Steam targets | ${asyncMs.toFixed(2)} ms | ${(asyncMs / syncMs).toFixed(2)}x sync time`)
+    if(asyncMs > syncMs * 2) throw new Error('Background snapshot took more than twice as long as sync')
+  }
   benchCold('first "e" raw Steam targets', function() {
     fuzzysort.cleanup()
     return steamRaw
@@ -1062,8 +1426,14 @@ async function benchmarks() {
     fuzzysort.go('e', steamPrepared)
   }, config)
 
-  bench('go Steam "el" unlimited', function() {
+  bench('go Steam "el" limit 10', function() {
     fuzzysort.go('el', steamPrepared, {limit:10})
+  }, config)
+  // Exercise the matcher rather than repeated-query history, with API defaults.
+  const steamQueries = ['e', 'el', 'eld', 's', 'st', 'sta']
+  let steamIndex = 0
+  bench('go Steam changing prefixes limit 10', function() {
+    fuzzysortApi.go(steamQueries[steamIndex++ % steamQueries.length], steamPrepared, {limit:10})
   }, config)
 
   bench('go raw cached limit 10', function() {
@@ -1191,7 +1561,6 @@ async function benchmarks() {
 
 
 // function getms() { return isNode ? Number(process.hrtime.bigint() / 10000n) / 100 : Date.now() }
-// const getms = Date.now
 const getms = () => performance.now()
 
 function benchCold(name, setup, code, {samplecount=25}={}) {
@@ -1215,6 +1584,7 @@ function benchCold(name, setup, code, {samplecount=25}={}) {
     '|', `${Math.round(hz).toLocaleString()} ops/sec`,
     `${speeddiffstr?speeddiffstr+' ':''}|`, samplecount, 'cold samples'
   )
+  return medianms
 }
 
 async function bench(name, code, {benchtime=2000}={}) {

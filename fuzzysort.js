@@ -2,9 +2,8 @@ export function single(search, target) {
   if(!search || !target) return null
   let query = getQuery(search)
   if(!isPrepared(target)) target = getPrepared(target)
-  if((query.bitflags & target._bitflags) !== query.bitflags) return null
-  let result = !query.hasSpace && query.lowerCodes.length === 2 ? algorithm2(query, target) : algorithm(query, target)
-  return result && materialize(result)
+  if((query._bitflags & target._bitflags) !== query._bitflags) return null
+  return matchTarget(new Result(target.target, null, null, projection(target)), query, target)
 }
 
 export function go(search, targets, options) {
@@ -19,53 +18,14 @@ export function go(search, targets, options) {
 
   let query = getQuery(search)
   if(keys) return goKeys(query, targets, options)
-
-  let searchBitflags = query.bitflags
-  let twoChar = !query.hasSpace && query.lowerCodes.length === 2
-  let threshold = denormalizeScore(options?.threshold ?? .5)
-  let limit = getLimit(options)
-  let scoreFn = options?.scoreFn
-  let resultCount = 0
-  let limited = 0
-  let getter = key && makeGetter(key)
-
-  for(let i = 0; i < targets.length; i++) {
-    let obj = targets[i]
-    let target = key ? getter === null ? obj[key] : getter(obj) : obj
-    if(!target) continue
-    if(!isPrepared(target)) target = getPrepared(target)
-    if((searchBitflags & target._bitflags) !== searchBitflags) continue
-    let result = twoChar ? algorithm2(query, target) : algorithm(query, target)
-    if(result === null) continue
-    let resultScore = result._score
-    if(scoreFn) {
-      result = materialize(result, key ? obj : undefined)
-      resultScore = scoreFn(result)
-      if(!resultScore) continue
-      result._score = resultScore = denormalizeScore(resultScore)
-    }
-    if(resultScore < threshold) continue
-
-    let room = resultCount < limit
-    if(room) resultCount++
-    else {
-      limited++
-      if(resultScore <= heap.peek()._score) continue
-    }
-    if(!scoreFn) result = materialize(result, key ? obj : undefined)
-    room ? heap.add(result) : heap.replaceTop(result)
-  }
-  return finishResults(resultCount, limited)
+  return goValues(query, targets, options, key)
 }
 
 export function highlight(result, open = '<b>', close = '</b>', threshold = .5) {
   let callback = typeof open === 'function' ? open : null
   let target = result.target
   if(result._bestKeyScore !== undefined && normalizeScore(result._score) < normalizeScore(result._bestKeyScore) * threshold) return callback ? [target] : target
-  let raw = result._indexes
-  let indexes = raw === undefined
-    ? result.indexes
-    : raw.slice(0, raw.len ?? raw.length).sort((a, b) => a - b)
+  let indexes = result._indexes === undefined ? result.indexes : resultIndexes(result, !!callback, true)
   if(!indexes.length) return callback ? [target] : target
 
   let output = callback ? [] : ''
@@ -75,9 +35,13 @@ export function highlight(result, open = '<b>', close = '</b>', threshold = .5) 
   for(let i = 0; i < indexes.length;) {
     let start = indexes[i++]
     let end = start + 1
-    while(indexes[i] === end) {
-      i++
-      end++
+    // Include trailing marks and skin tones, merging adjacent matches.
+    while(end < target.length) {
+      if(indexes[i] === end) { i++; end++; continue }
+      if(target.charCodeAt(end) < 0x300) break
+      let code = target.codePointAt(end)
+      if(!/[\p{M}\p{Emoji_Modifier}]/u.test(String.fromCodePoint(code))) break
+      end += code > 0xffff ? 2 : 1
     }
     let before = target.slice(lastIndex, start)
     let match = target.slice(start, end)
@@ -96,10 +60,25 @@ export function score(result) {
 }
 
 export function remap(mappings) {
-  for(let char in mappings) {
-    remappings[char] = mappings[char]
-    if(char.charCodeAt(0) < 128) customAsciiRemappings = true
+  // Prepared targets, deferred snapshots and old results keep their generation.
+  let next = {...rules}
+  for(let char of Object.keys(mappings)) {
+    if(!/^.$/su.test(char)) continue
+    // The only unconditional length expansion in Unicode lowercasing.
+    // Make it explicit so word starts and projected positions stay aligned.
+    next[char] = mappings[char].replace(/İ/g, 'I\u0307')
   }
+
+  // Escape custom ASCII keys (including regexp syntax) and skip all other
+  // ordinary ASCII characters instead of calling the mapper on every unit.
+  let ascii = ''
+  for(let key of Object.keys(next)) {
+    if(key.length === 1 && key.charCodeAt(0) < 128) ascii += '\\x' + key.charCodeAt(0).toString(16).padStart(2, '0')
+  }
+  // Keep this multi-character property unmangled: every single character
+  // (including a minifier-generated name) is a possible user mapping.
+  if(ascii) next.ascii = new RegExp('[^\\x00-\\x7f]|[\\\\"\\x60' + ascii + ']', 'gu')
+  rules = next
   cleanup()
 }
 
@@ -108,143 +87,185 @@ export function prepare(target) { return prepTarget(target) }
 export function snapshot(targets, options) { return new SnapshotTargets(targets, options) }
 
 export function cleanup() {
-  targetCache.clear(); searchCache.clear(); heap.clear()
+  kinds = remappings = undefined
+  cachedCount = 0
+  arrayCache = new WeakMap()
+  targetCache.clear(); searchCache.clear()
   simpleMatch = []; strictMatch = []
   seen = []; seenAt = []
-  changes = []; partials = []; spaceScores = []
+  partStarts = []; partials = []; spaceScores = []
   partIndexes = []; winnerIndexes = []; winnerScores = []; winnerKeys = []
-  keyTargets = []; keyResults = []; candidateBitOffsets = []
+  candidateBitOffsets = []
   seenGeneration = 0
 }
 
 
-function goSnapshotValues(search, snapshot, options, singleChar) {
-  let targets = snapshot._targets
-  let objects = snapshot._objects
+function goValues(query, targets, options, key, snapshot) {
+  let indexed = snapshot !== undefined
+  let objects = snapshot?._objects
+  let rows = snapshot?._rows
+  let hits = snapshot?._hits
+  let indexedLength = snapshot?._candidateLength
+  let letter = isLetter(query)
+  let direct = !query._hasSpace && (letter || query._lower.length > 1)
+  let pair = query._parts.length === 2 && query._parts.every(isLetter)
   let threshold = denormalizeScore(options?.threshold ?? .5)
   let limit = getLimit(options)
   let scoreFn = options?.scoreFn
-  let searchLen = search.lowerCodes.length
-  let shortSearch = !search.hasSpace && searchLen <= 3
-  let twoChar = !search.hasSpace && searchLen === 2
-  let rows = snapshot._candidateRows
-  let rowsLength = snapshot._candidateLength
-  let matchedRows = snapshot._rows
-  let matchedCount = 0
-  let resultCount = 0
-  let limited = 0
+  let filterGaps = direct && !letter && !scoreFn && threshold > -13000
+  // A gapped two-character strict match needs both word starts.
+  let required = query._lower.length === 2 ? query._bitflags : query._firstFlag
+  let worst = -INF
+  let results = []
+  let total = 0
+  let getter = key && makeGetter(key)
+  // A positional hit needs just an identity check, even after in-place edits.
+  // Keep large string collections out of the permanent per-string Map.
+  let cache = !indexed && (key || typeof targets[0] === 'string') && positionalCache(targets, 1)
+  // Only copy the scratch match for the heap or a user callback.
+  let scratch = new Result()
 
-  for(let n = 0; n < rowsLength; n++) {
-    let i = rows === null ? n : rows[n]
-    let target = targets[i]
-    if(target === noTarget || (search.bitflags & target._bitflags) !== search.bitflags) continue
-    let targetShort = shortSearch && target.target.length < 65535
-    let cutoff = !scoreFn && threshold === -INF && resultCount >= limit ? heap.peek()._score : -INF
+  for(let n = 0; n < (indexedLength ?? targets.length); n++) {
+    let i = indexed ? rows[n] : n
+    let obj = targets[i]
+    let lower = indexed && snapshot._lowers[i]
+    let short = indexed && lower.length < 65535
+    let target = obj
+    if(indexed) {
+      // Packed letters and sequences need only the columns.
+      target = short && direct ? null : snapshot._at(i)
+    } else {
+      if(getter) target = getter(target)
+      if(!target) {
+        if(cache) cache[i] = undefined
+        continue
+      }
+      if(cache && typeof target === 'string') {
+        let cached = cache[i]
+        target = cached && cached.target === target ? cached : cache[i] = prepTarget(target)
+      } else if(!isPrepared(target)) target = getPrepared(target)
+      if((query._bitflags & target._bitflags) !== query._bitflags) continue
+      lower = target._targetLower
+    }
     let result
-    if(singleChar && targetShort) result = algorithm1(search, target, snapshot._first, i)
-    else if(twoChar && targetShort) {
-      let start = snapshot._offsets[i]
-      let end = snapshot._offsets[i + 1]
-      result = algorithm2(search, target, snapshot._beginnings, start, end, cutoff)
-    } else if(twoChar) result = algorithm2(search, target, null, 0, 0, cutoff)
-    else if(targetShort) {
-      let start = snapshot._offsets[i]
-      let end = snapshot._offsets[i + 1]
-      result = algorithm(search, target, false, false, false, true, snapshot._beginnings, start, end, cutoff)
-    } else result = algorithm(search, target, false, false, false, true, null, 0, 0, cutoff)
+    if(letter && (!indexed || short)) {
+      // A letter bit guarantees a hit, even when length rules out a top score.
+      if(threshold === -INF && 1 - lower.length <= worst) result = prunedMatch
+      else result = indexed
+        ? matchIndexedLetter(scratch, query, snapshot, i)
+        : matchRawLetter(scratch, query, target)
+    } else if(filterGaps && (!indexed || short) &&
+      ((indexed ? snapshot._wordFlags[i] : target._wordFlags) & required) !== required && !lower.includes(query._lower)) {
+      // A non-strict gap costs at least 13 * 1000 points. Keep possible
+      // prefix hits: an extension can still match under a lower threshold.
+      if(indexed) hits[i >> 5] |= 1 << i
+      continue
+    } else if(pair && (!indexed || short)) {
+      result = matchLetterPair(scratch, query, target, snapshot, i)
+    } else result = matchTarget(scratch, query, target, short && snapshot, i, false, indexed && threshold === -INF ? worst : -INF)
     if(result === null) continue
-    matchedRows[matchedCount++] = i
+    if(indexed && !letter) hits[i >> 5] |= 1 << i
     if(result === prunedMatch) {
-      limited++
+      total++
       continue
     }
     let resultScore = result._score
     if(scoreFn) {
-      result = materialize(result, objects?.[i])
+      result = new Result(indexed ? obj : target.target, key ? obj : objects?.[i], result, indexed ? projection(snapshot, i) : projection(target))
       resultScore = scoreFn(result)
       if(!resultScore) continue
       result._score = resultScore = denormalizeScore(resultScore)
     }
     if(resultScore < threshold) continue
 
-    let room = resultCount < limit
-    if(room) resultCount++
-    else {
-      limited++
-      if(resultScore <= heap.peek()._score) continue
-    }
-    if(objects && !scoreFn) result = materialize(result, objects[i])
-    room ? heap.add(result) : heap.replaceTop(result)
+    total++
+    if(results.length >= limit && resultScore <= results[0]._score) continue
+    if(!scoreFn) result = new Result(indexed ? obj : target.target, key ? obj : objects?.[i], result, indexed ? projection(snapshot, i) : projection(target))
+    admit(results, result, limit)
+    if(!scoreFn && results.length >= limit) worst = results[0]._score
   }
-  snapshot._matchedRowsLen = matchedCount
-  return finishResults(resultCount, limited, !objects && !scoreFn && materialize)
+  return finishResults(results, total)
 }
 
 function goSnapshot(search, snapshot, options) {
   if(options?.key || options?.keys) throw new Error('fuzzysort: key/keys must be provided to snapshot(), not go()')
   snapshot._finish()
 
-  if(!search) return allSnapshot(snapshot, options)
+  if(!search) return all(snapshot._objects ?? snapshot._targets, options, snapshot)
 
   let query = getQuery(search)
   let backtrack = snapshot._backtrack(query, options)
   if(backtrack) return backtrack
 
-  snapshot._beginSearch(query)
-  try {
-    let results
-    if(snapshot._mode < 2) {
-      let searchLen = query.lowerCodes.length
-      let code = query.lowerCodes[0]
-      let singleChar = searchLen === 1 && code >= 97 && code <= 122
-      results = goSnapshotValues(query, snapshot, options, singleChar)
-    } else results = goKeys(query, snapshot._objects, options, snapshot)
-    snapshot._endSearch(query)
-    snapshot._remember(query, results, options)
-    return results
-  } catch(error) {
-    snapshot._resetSearch()
-    throw error
+  if(!query._bitflags) return finishResults([], 0)
+  // A score callback may search the same snapshot. Share the immutable
+  // columns, never the outer search's candidate list or incomplete hits.
+  if(snapshot._searching) {
+    snapshot = Object.create(snapshot)
+    snapshot._rows = new Uint32Array(snapshot._rows.length)
+    snapshot._hits = new Uint32Array(snapshot._hits.length)
+    snapshot._history = []
+    snapshot._lastQuery = null
   }
+  snapshot._matchRows(query)
+  let results
+  snapshot._searching = true
+  try {
+    results = snapshot._mode < 2
+      ? goValues(query, snapshot._targets, options, null, snapshot)
+      : goKeys(query, snapshot._objects, options, snapshot)
+  } finally {
+    snapshot._searching = false
+  }
+  // A letter already has an exact hit list in the inverted index.
+  if(!isLetter(query)) snapshot._lastQuery = query
+  snapshot._remember(query, results, options)
+  return results
+}
+
+function canMatchKey(query, flags) {
+  if(!query._hasSpace) return (query._bitflags & flags) === query._bitflags
+  for(let part of query._parts) if((part._bitflags & flags) === part._bitflags) return true
+  return false
 }
 
 function goKeys(query, objects, options, snapshot) {
   let indexed = snapshot !== undefined
   let keys = indexed ? null : options.keys
   let getters = indexed ? null : keys.map(makeGetter)
-  let targets = indexed ? snapshot._targets : null
   let keysLength = indexed ? snapshot._keysLength : keys.length
-  let searchBitflags = query.bitflags
-  let hasSpace = query.hasSpace
-  let spaceCount = query.parts.length
+  let searchBitflags = query._bitflags
+  let hasSpace = query._hasSpace
+  let spaceCount = query._parts.length
   let threshold = denormalizeScore(options?.threshold ?? .5)
   let limit = getLimit(options)
-  let searchLen = query.lowerCodes.length
-  let short = indexed && !hasSpace && searchLen <= 3
-  let twoChar = !hasSpace && searchLen === 2
-  let code = query.lowerCodes[0]
-  let singleChar = short && searchLen === 1 && code >= 97 && code <= 122
+  let singleChar = indexed && isLetter(query)
   let scoreFn = options?.scoreFn
-  let deferMaterialization = indexed && !scoreFn && (limit !== INF || threshold > -INF)
-  let rows = indexed ? snapshot._candidateRows : null
+  let cache = !indexed && positionalCache(objects, keysLength)
+  let keyTargets = indexed ? null : []
+  let scratch = Array.from({length:keysLength}, () => new Result())
+  let rows = snapshot?._rows
   let rowsLength = indexed ? snapshot._candidateLength : objects.length
-  let matchedRows = indexed ? snapshot._rows : null
-  let matchedCount = 0
-  let resultCount = 0
-  let limited = 0
+  let hits = snapshot?._hits
+  let results = []
+  let total = 0
 
   outer: for(let n = 0; n < rowsLength; n++) {
-    let i = rows === null ? n : rows[n]
+    let i = indexed ? rows[n] : n
     let row = i * keysLength
-    if(indexed) {
-      if((searchBitflags & snapshot._bitflags[i]) !== searchBitflags) continue
-    } else {
+    if(!indexed) {
       let obj = objects[i]
       let keysBitflags = 0
       for(let k = 0; k < keysLength; k++) {
-        let target = getters[k] === null ? obj[keys[k]] : getters[k](obj)
-        if(!target) target = noTarget
-        else if(!isPrepared(target)) target = getPrepared(target)
+        let target = getters[k](obj)
+        if(cache && typeof target === 'string' && target) {
+          let cached = cache[row + k]
+          target = cached && cached.target === target ? cached : cache[row + k] = getPrepared(target)
+        } else {
+          if(cache) cache[row + k] = undefined
+          if(!target) target = noTarget
+          else if(!isPrepared(target)) target = getPrepared(target)
+        }
         keyTargets[k] = target
         keysBitflags |= target._bitflags
       }
@@ -256,69 +277,35 @@ function goKeys(query, objects, options, snapshot) {
     }
 
     for(let k = 0; k < keysLength; k++) {
-      let target = indexed ? targets[row + k] : keyTargets[k]
-      if(target === noTarget) {
-        keyResults[k] = noTarget
-        continue
-      }
+      let target = indexed ? snapshot._at(row + k) : keyTargets[k]
+      // A skipped key must not contribute the previous row's score.
+      scratch[k]._score = -INF
+      if(target === noTarget || !canMatchKey(query, target._bitflags)) continue
 
-      if(hasSpace && indexed) {
-        let possible = false
-        for(let s = 0; s < spaceCount; s++) {
-          let partBitflags = query.parts[s].bitflags
-          if((partBitflags & target._bitflags) === partBitflags) {
-            possible = true
-            break
-          }
-        }
-        if(!possible) {
-          keyResults[k] = noTarget
-          continue
-        }
-      } else if(!hasSpace && (searchBitflags & target._bitflags) !== searchBitflags) {
-        keyResults[k] = noTarget
-        continue
-      }
+      let short = indexed && target._targetLower.length < 65535
+      let match = singleChar && short
+        ? matchIndexedLetter(scratch[k], query, snapshot, row + k)
+        : matchTarget(scratch[k], query, target, short && snapshot, row + k, hasSpace)
 
-      let match
-      if(indexed) {
-        let valueRow = row + k
-        let targetShort = short && target.target.length < 65535
-        if(singleChar && targetShort) match = algorithm1(query, target, snapshot._first, valueRow)
-        else if(twoChar && targetShort) {
-          let start = snapshot._offsets[valueRow]
-          let end = snapshot._offsets[valueRow + 1]
-          match = algorithm2(query, target, snapshot._beginnings, start, end)
-        } else if(twoChar) match = algorithm2(query, target)
-        else if(targetShort) {
-          let start = snapshot._offsets[valueRow]
-          let end = snapshot._offsets[valueRow + 1]
-          match = algorithm(query, target, false, false, false, true, snapshot._beginnings, start, end)
-        } else match = algorithm(query, target, false, hasSpace)
-      } else match = twoChar ? algorithm2(query, target) : algorithm(query, target, false, hasSpace)
-
-      if(match === null) {
-        keyResults[k] = noTarget
-        continue
-      }
-      keyResults[k] = deferMaterialization ? match : materialize(match)
+      if(match === null) continue
+      match.target = target.target
+      match._projection = projection(target)
       if(hasSpace) {
-        mergePartScores(spaceCount)
         for(let s = 0; s < spaceCount; s++) {
           let partScore = partials[s]
+          spaceScores[s] = combineScore(spaceScores[s], partScore)
           if(partScore <= winnerScores[s]) continue
           winnerScores[s] = partScore
           winnerKeys[s] = k
           let source = partIndexes[s]
           let winner = winnerIndexes[s] ||= []
-          winner.length = source.length
-          for(let j = 0; j < source.length; j++) winner[j] = source[j]
+          copyIndexes(winner, source, source.length)
         }
       }
     }
 
     if(hasSpace) for(let s = 0; s < spaceCount; s++) if(winnerKeys[s] !== -1) {
-      appendIndexes(keyResults[winnerKeys[s]]._indexes, winnerIndexes[s])
+      appendIndexes(scratch[winnerKeys[s]]._indexes, winnerIndexes[s])
     }
 
     let resultScore
@@ -330,391 +317,306 @@ function goKeys(query, objects, options, snapshot) {
         resultScore += partScore
       }
     } else {
-      resultScore = mergeScores(keyResults, keysLength)
+      resultScore = mergeScores(scratch)
       if(resultScore === -INF) continue
     }
-    if(indexed) matchedRows[matchedCount++] = i
+    if(indexed) hits[i >> 5] |= 1 << i
 
-    let result = deferMaterialization ? null : captureKeysResult(keyResults, keysLength, objects[i], resultScore, hasSpace)
+    let result
     if(scoreFn) {
+      result = captureKeysResult(scratch, objects[i], resultScore, hasSpace)
       resultScore = scoreFn(result)
       if(!resultScore) continue
       result._score = resultScore = denormalizeScore(resultScore)
     }
     if(resultScore < threshold) continue
 
-    let room = resultCount < limit
-    if(room) resultCount++
-    else {
-      limited++
-      if(resultScore <= heap.peek()._score) continue
-    }
-    if(result === null) result = captureKeysResult(keyResults, keysLength, objects[i], resultScore, hasSpace)
-    room ? heap.add(result) : heap.replaceTop(result)
+    total++
+    if(results.length >= limit && resultScore <= results[0]._score) continue
+    if(!scoreFn) result = captureKeysResult(scratch, objects[i], resultScore, hasSpace)
+    admit(results, result, limit)
   }
-  if(indexed) snapshot._matchedRowsLen = matchedCount
-  return finishResults(resultCount, limited, deferMaterialization && materializeKeys)
+  return finishResults(results, total)
 }
 
-function allSnapshot(snapshot, options) {
-  let results = []
-  let targets = snapshot._targets
-  let objects = snapshot._objects
-  let keysLength = snapshot._keysLength
-  let total = keysLength === undefined ? targets.length : objects.length
-  results.total = total
-
-  let limit = getLimit(options)
-  for(let i = 0, length = Math.min(total, limit); i < length; i++) {
-    if(keysLength === undefined) {
-      results.push(newResult(targets[i].target, -INF, objects?.[i]))
-      continue
-    }
-    let row = i * keysLength
-    for(let k = 0; k < keysLength; k++) {
-      let target = targets[row + k]
-      keyResults[k] = target === noTarget ? noTarget : newResult(target.target, -INF)
-    }
-    results.push(captureKeysResult(keyResults, keysLength, objects[i], -INF))
-  }
-  return results
+function copyIndexes(to, from, length, start = 0) {
+  if(to.length !== length) to.length = length
+  for(let i = 0; i < length; i++) to[i] = from[start + i]
 }
 
-function all(targets, options) {
+function combineScore(best, score) {
+  if(score > -1000 && best > -INF) best = Math.max(best, (best + score) / 4)
+  return Math.max(best, score)
+}
+
+function appendIndexes(indexes, additions) {
+  let length = indexes._len
+  outer: for(let i = 0; i < additions.length; i++) {
+    let index = additions[i]
+    for(let j = 0; j < length; j++) if(indexes[j] === index) continue outer
+    indexes[length++] = index
+  }
+  indexes._len = length
+}
+
+function mergeScores(results) {
+  let total = -INF
+  for(let i = 0; i < results.length; i++) total = combineScore(total, results[i]._score)
+  return total
+}
+
+function makeGetter(key) {
+  if(typeof key === 'function') return key
+  let path = Array.isArray(key) ? key
+    : typeof key === 'string' && key.includes('.') ? key.split('.') : null
+  if(path === null) return obj => obj[key]
+  return obj => {
+    if(path !== key) {
+      let direct = obj[key]
+      if(direct !== undefined) return direct
+    }
+    for(let i = 0; obj && i < path.length; i++) obj = obj[path[i]]
+    return obj
+  }
+}
+
+function getLimit(options) {
+  return (options?.limit ?? 10) || INF
+}
+
+function all(targets, options, snapshot) {
   let results = []
   results.total = targets.length
   let limit = getLimit(options)
   let key = options?.key
-  let keys = !key && options?.keys
-
-  if(keys) {
-    let getters = keys.map(makeGetter)
-    for(let obj of targets) {
-      for(let k = keys.length - 1; k >= 0; k--) {
-        let target = getters[k] === null ? obj[keys[k]] : getters[k](obj)
-        if(!target) keyResults[k] = noTarget
-        else {
-          if(!isPrepared(target)) target = getPrepared(target)
-          target._score = -INF
-          target._indexes.len = 0
-          keyResults[k] = target
-        }
-      }
-      results.push(captureKeysResult(keyResults, keys.length, obj, -INF))
-      if(results.length >= limit) break
-    }
-    return results
-  }
-
+  let keys = key ? undefined : options?.keys
+  let getters = keys && keys.map(makeGetter)
   let getter = key && makeGetter(key)
-  for(let obj of targets) {
-    let target = key ? getter === null ? obj[key] : getter(obj) : obj
-    if(target == null) continue
-    if(!isPrepared(target)) target = getPrepared(target)
-    if(key) target = newResult(target.target, -INF, obj)
-    else {
-      target._score = -INF
-      target._indexes.len = 0
+  let width = snapshot?._keysLength ?? keys?.length
+
+  for(let i = 0; i < targets.length && results.length < limit; i++) {
+    let obj = targets[i]
+    if(width !== undefined) {
+      let result = new KeysResult(width, obj, -INF)
+      for(let k = width - 1; k >= 0; k--) {
+        let value = snapshot ? snapshot._targets[i * width + k] : getters[k](obj)
+        result[k] = new Result(value ? targetText(value) : '')
+      }
+      results.push(result)
+    } else if(snapshot) {
+      results.push(new Result(snapshot._targets[i] ?? '', snapshot._objects?.[i]))
+    } else {
+      let target = getter ? getter(obj) : obj
+      if(target != null) results.push(new Result(targetText(target), key ? obj : null))
     }
-    results.push(target)
-    if(results.length >= limit) break
   }
   return results
 }
 
-function finishResults(length, limited, transform) {
-  if(!length) return noResults
-  let results = new Array(length)
-  for(let i = length - 1; i >= 0; i--) {
-    let result = heap.poll()
-    if(transform) result = transform(result)
+// The output array is the heap. Preserve insertion and left-child tie order.
+function admit(results, result, limit) {
+  if(results.length < limit) siftUp(results, results.length, result)
+  else replaceRoot(results, results.length, result)
+}
+
+function siftUp(items, index, item) {
+  while(index > 0) {
+    let parent = (index - 1) >> 1
+    if(item._score >= items[parent]._score) break
+    items[index] = items[parent]
+    index = parent
+  }
+  items[index] = item
+}
+
+function replaceRoot(items, length, item) {
+  let index = 0
+  for(let child = 1; child < length; child = 1 + index * 2) {
+    let right = child + 1
+    if(right < length && items[right]._score < items[child]._score) child = right
+    items[index] = items[child]
+    index = child
+  }
+  siftUp(items, index, item)
+}
+
+function finishResults(results, total) {
+  for(let i = results.length - 1; i >= 0; i--) {
+    let result = results[0]
+    if(i) replaceRoot(results, i, results[i])
     if(result instanceof KeysResult && !result._partWinners) markBestKeyScore(result)
     results[i] = result
   }
-  results.total = length + limited
+  results.total = total
   return results
 }
 
-function materializeKeys(result) {
-  for(let k = 0; k < result.length; k++) if(result[k] !== noTarget) result[k] = materialize(result[k])
+// Matching
+function matchIndexedLetter(result, search, snapshot, row) {
+  let lower = snapshot._lowers[row]
+  let start = snapshot._offsets[row], end = snapshot._offsets[row + 1]
+  let matchI = snapshot._wordFlags[row] & search._bitflags
+    ? firstBeginning(lower, search._code, snapshot._beginnings, start, end) : -1
+  let strict = matchI >= 0
+  if(!strict) matchI = lower.indexOf(search._lower)
+  let count = end - start
+  let score = positionScore(matchI, strict, count) - (lower.length - 1)
+  return recordSingle(result, matchI, score)
+}
+
+function recordSingle(result, index, score) {
+  result._score = score
+  result._indexes[0] = index
+  result._indexes._len = 1
   return result
 }
 
-
-function algorithm1(search, target, firstTable, row) {
-  let matchI = target._targetLower.indexOf(search._lower)
-  if(matchI === -1) return null
-  let beginning = firstTable[row * 26 + search.lowerCodes[0] - 97]
-  let strict = beginning !== 0
-  if(strict) matchI = beginning - 1
-  let score = matchI === 0 ? 0 : -matchI * matchI * .2
+function positionScore(index, strict, count, score = 0) {
+  if(index) score -= index * index * .2
   if(!strict) score *= 1000
-  else if(target._beginningsLen > 24) score *= (target._beginningsLen - 24) * 10
-  target._score = score - target._targetLowerCodes.length + 1
-  target._indexes[0] = matchI
-  target._indexes.len = 1
-  return target
+  else if(count > 24) score *= (count - 24) * 10
+  return score
 }
 
-function algorithm2(search, target, beginnings = null, start = 0, end = 0, cutoff = -INF) {
-  let targetCodes = target._targetLowerCodes
-  let targetLen = targetCodes.length
-  let firstCode = search.lowerCodes[0]
-  let secondCode = search.lowerCodes[1]
-
-  let first = 0
-  while(targetCodes[first] !== firstCode) if(++first >= targetLen) return null
-  let second = first + 1
-  while(targetCodes[second] !== secondCode) if(++second >= targetLen) return null
-
-  if(cutoff !== -INF && scoreCeiling(2, targetLen) <= cutoff) return prunedMatch
-
-  if(beginnings === null) {
-    beginnings = target._beginnings
-    if(beginnings === null) target._beginnings = beginnings = makeBeginnings(target)
-    end = beginnings.length
+// Cache the last letter on raw targets. Repeated searches can skip a full
+// word-start scan without storing all the starts for a one-letter query.
+function matchRawLetter(result, search, target) {
+  let code = search._code
+  let lower = target._targetLower
+  let index = target._single >> 16
+  if((target._single & 65535) !== code) {
+    let first = lower.indexOf(search._lower)
+    if(first < 0) return null
+    let i = target._starts
+      ? firstBeginning(lower, code, getBeginnings(target), 0, target._beginningsLen)
+      : scanBeginnings(target, code)
+    // High half: signed position (complement for non-strict); low half: code.
+    index = i >= 0 ? i : ~first
+    if(index === (index << 16 >> 16)) target._single = index << 16 | code
   }
-
-  let substringI = target._targetLower.indexOf(search._lower, first)
-  let substring = substringI !== -1
-  let low = lowerBound(beginnings, start, end, substringI)
-  let substringStart = substring && low < end && beginnings[low] === substringI
-  let strict = substringStart && substringI === first
-
-  if(!strict) {
-    let firstBeginning = start
-    while(firstBeginning < end && beginnings[firstBeginning] < first) firstBeginning++
-
-    for(let backtracks = 0; firstBeginning < end;) {
-      let strictFirst = beginnings[firstBeginning]
-      if(targetCodes[strictFirst] !== firstCode) {
-        firstBeginning++
-        continue
-      }
-
-      let consecutive = strictFirst + 1
-      if(targetCodes[consecutive] === secondCode) {
-        first = strictFirst
-        second = consecutive
-        strict = true
-        break
-      }
-
-      let secondBeginning = firstBeginning + 1
-      while(secondBeginning < end && beginnings[secondBeginning] <= consecutive) secondBeginning++
-      while(secondBeginning < end && targetCodes[beginnings[secondBeginning]] !== secondCode) secondBeginning++
-      if(secondBeginning < end) {
-        first = strictFirst
-        second = beginnings[secondBeginning]
-        strict = true
-        break
-      }
-
-      if(++backtracks > 200) break
-      firstBeginning++
-    }
-  }
-
-  if(substring && !substringStart) {
-    while(low < end && beginnings[low] <= substringI) low++
-    for(; low < end; low++) {
-      let index = beginnings[low]
-      if(targetCodes[index] === firstCode && targetCodes[index + 1] === secondCode) {
-        substringI = index
-        substringStart = true
-        break
-      }
-    }
-  }
-
-  if(substring && (!strict || substringStart)) {
-    first = substringI
-    second = substringI + 1
-  }
-
-  let resultScore = second - first === 1 ? 0 : first - second * 2 - 11
-  if(first) resultScore -= first * first * .2
-  if(!strict) resultScore *= 1000
-  else if(end - start > 24) resultScore *= (end - start - 24) * 10
-
-  let lengthPenalty = (targetLen - 2) / 2
-  resultScore -= lengthPenalty
-  if(substring) resultScore /= 5
-  if(substringStart) resultScore /= 5
-  resultScore -= lengthPenalty
-  let substringEnd = substring && second === first + 1 && (second + 1 === targetLen || isBeginning(beginnings, start, end, second + 1))
-  target._score = substringEnd ? resultScore + Math.min(4, -resultScore / 2) : resultScore
-  target._indexes[0] = first
-  target._indexes[1] = second
-  target._indexes.len = 2
-  return target
+  let strict = index >= 0
+  if(!strict) index = ~index
+  let score = positionScore(index, strict, target._beginningsLen) - (lower.length - 1)
+  return recordSingle(result, index, score)
 }
 
-function algorithm(search, target, spaces = false, partial = false, changed = false, singleMatch = true, beginnings = null, start = 0, end = 0, cutoff = -INF) {
-  if(!spaces && search.hasSpace) return algorithmSpaces(search, target, partial)
+function firstBeginning(lower, code, starts, start, end) {
+  for(let i = start; i < end; i++) if(lower.charCodeAt(starts[i]) === code) return starts[i]
+  return -1
+}
 
-  let searchCodes = search.lowerCodes
-  let targetCodes = target._targetLowerCodes
-  let searchLen = searchCodes.length
+function matchTarget(result, search, target, snapshot, row, partial = false, cutoff = -INF) {
+  if(search._hasSpace) return snapshot
+    ? matchParts(result, search, target, partial, snapshot._beginnings, snapshot._offsets[row], snapshot._offsets[row + 1])
+    : matchParts(result, search, target, partial, null, 0, 0)
+  if(search._lower.length === 1) return matchRawLetter(result, search, target)
+  return matchSequence(result, search, target, null, 0, 0, cutoff, snapshot, row)
+}
+
+// Match whole code points but keep UTF-16 positions for scoring and slicing.
+function matchSimple(search, lower) {
+  let query = search._points
+  let at = 0, n = 0
+  for(let i = 0; i < query.length; i++) {
+    let point = query[i]
+    at = lower.indexOf(point, at)
+    if(at < 0) return false
+    simpleMatch[n++] = at++
+    if(point.length === 2) simpleMatch[n++] = at++
+  }
+  return true
+}
+
+function matchSequence(result, search, target, starts, start, end, cutoff = -INF, snapshot, row) {
+  let targetCodes = snapshot ? snapshot._lowers[row] : target._targetLower
+  let searchLen = search._lower.length
   let targetLen = targetCodes.length
-  let searchCode = searchCodes[0]
-  let searchI = 0
-  let targetI = 0
-  for(;;) {
-    if(searchCode === targetCodes[targetI]) {
-      simpleMatch[searchI] = targetI
-      if(++searchI === searchLen) break
-      searchCode = searchCodes[searchI]
-    }
-    if(++targetI >= targetLen) return null
+  if(!searchLen || searchLen > targetLen || !matchSimple(search, targetCodes)) return null
+  if(cutoff !== -INF && scoreCeiling(searchLen, targetLen) <= cutoff) return prunedMatch
+
+  let canStart = true
+  if(snapshot) {
+    starts = snapshot._beginnings
+    start = snapshot._offsets[row]
+    end = snapshot._offsets[row + 1]
+    // A strict match must start a word.
+    canStart = snapshot._wordFlags[row] & search._firstFlag
+  } else if(!starts) {
+    starts = getBeginnings(target)
+    end = target._beginningsLen
   }
-
-  if(cutoff !== -INF && searchLen > 1 && scoreCeiling(searchLen, targetLen) <= cutoff) return prunedMatch
-
-  if(searchLen === 1 && !changed && singleMatch) {
-    let matchI
-    let strict
-    if(target._singleMatchCode === searchCode) {
-      matchI = target._singleMatchIndex
-      strict = target._singleMatchStrict
-    } else if(target._nextBeginningIndexes !== null) {
-      let next = target._nextBeginningIndexes
-      targetI = simpleMatch[0] === 0 ? 0 : next[simpleMatch[0] - 1]
-      while(targetI < targetLen && searchCode !== targetCodes[targetI]) targetI = next[targetI]
-      strict = targetI < targetLen
-      matchI = strict ? targetI : simpleMatch[0]
-    } else {
-      prepareSingleMatch(target, searchCode, simpleMatch[0])
-      matchI = target._singleMatchIndex
-      strict = target._singleMatchStrict
-    }
-
-    let resultScore = matchI === 0 ? 0 : -matchI * matchI * .2
-    if(!strict) resultScore *= 1000
-    else if(target._beginningsLen > 24) resultScore *= (target._beginningsLen - 24) * 10
-    target._score = resultScore - (targetLen - 1)
-    target._indexes[0] = matchI
-    target._indexes.len = 1
-    return target
-  }
-
-  searchI = 0
-  let strict = false
-  let strictLen = 0
-  let next = target._nextBeginningIndexes
-  if(beginnings === null && next === null) next = target._nextBeginningIndexes = makeNextBeginnings(target)
-  let beginningLen = beginnings === null ? (changed ? 0 : target._beginningsLen) : end - start
-  if(!beginningLen) {
-    beginningLen = 1
-    for(let i = next[0]; i < targetLen; i = next[i]) beginningLen++
-    if(!changed) target._beginningsLen = beginningLen
-  }
-
-  let substringI = searchLen <= 1 ? -1 : target._targetLower.indexOf(search._lower, simpleMatch[0])
+  let substringI = searchLen === 1 ? -1
+    : simpleMatch[searchLen - 1] - simpleMatch[0] === searchLen - 1 ? simpleMatch[0]
+    : targetCodes.indexOf(search._lower, simpleMatch[0])
   let isSubstring = substringI !== -1
-  let substringStart = isSubstring && (substringI === 0 || (beginnings
-    ? isBeginning(beginnings, start, end, substringI)
-    : next[substringI - 1] === substringI))
-
-  if(substringStart && substringI === simpleMatch[0]) strict = true
-  else {
-    targetI = simpleMatch[0] === 0 ? 0 : beginnings
-      ? nextBeginning(beginnings, start, end, simpleMatch[0] - 1, targetLen)
-      : next[simpleMatch[0] - 1]
-    let backtracks = 0
-    if(targetI !== targetLen) for(;;) {
-      if(targetI >= targetLen) {
-        if(searchI <= 0 || ++backtracks > 200) break
-        searchI--
-        let previous = strictMatch[--strictLen]
-        targetI = beginnings
-          ? nextBeginning(beginnings, start, end, previous, targetLen)
-          : next[previous]
-      } else if(searchCodes[searchI] === targetCodes[targetI]) {
-        strictMatch[strictLen++] = targetI
-        if(++searchI === searchLen) {
-          strict = true
-          break
-        }
-        targetI++
-      } else targetI = beginnings
-        ? nextBeginning(beginnings, start, end, targetI, targetLen)
-        : next[targetI]
-    }
-  }
-
-  if(isSubstring && !substringStart) {
-    if(beginnings) {
-      for(let b = start; b < end; b++) {
-        let i = beginnings[b]
-        if(i <= substringI) continue
-        let s = 0
-        for(; s < searchLen && searchCodes[s] === targetCodes[i + s]; s++);
-        if(s === searchLen) {
-          substringI = i
-          substringStart = true
-          break
-        }
-      }
-    } else for(let i = 0; i < next.length; i = next[i]) {
-      if(i <= substringI) continue
-      let s = 0
-      for(; s < searchLen && searchCodes[s] === targetCodes[i + s]; s++);
-      if(s === searchLen) {
+  let substringStart = false
+  if(canStart && isSubstring) {
+    // Prefer a later substring when it starts a word.
+    for(let b = start; b < end; b++) {
+      let i = starts[b]
+      if(i === substringI || i > substringI && targetCodes.startsWith(search._lower, i)) {
         substringI = i
         substringStart = true
         break
       }
     }
   }
+  let strict = substringStart && substringI === simpleMatch[0]
+    || canStart && matchStrict(search._points, targetCodes, starts, start, end,
+      !substringStart && searchLen === 2 && search._points.length === 2)
 
-  let matches
-  if(!strict) {
-    if(isSubstring) for(let i = 0; i < searchLen; i++) simpleMatch[i] = substringI + i
-    matches = simpleMatch
-  } else if(substringStart) {
-    for(let i = 0; i < searchLen; i++) simpleMatch[i] = substringI + i
-    matches = simpleMatch
-  } else matches = strictMatch
+  let matches = strict && !substringStart ? strictMatch : simpleMatch
+  if(isSubstring && (!strict || substringStart)) {
+    for(let i = 0; i < searchLen; i++) matches[i] = substringI + i
+  }
 
   let matchEnd = matches[searchLen - 1] + 1
-  let substringEnd = isSubstring && matchEnd - matches[0] === searchLen && (matchEnd === targetLen || (beginnings
-    ? isBeginning(beginnings, start, end, matchEnd)
-    : next[matchEnd - 1] === matchEnd))
-  target._score = calculateScore(matches, searchLen, targetLen, strict, beginningLen, isSubstring, substringStart, substringEnd)
-  for(let i = 0; i < searchLen; i++) target._indexes[i] = matches[i]
-  target._indexes.len = searchLen
-  return target
+  let substringEnd = isSubstring && matchEnd - matches[0] === searchLen &&
+    (matchEnd === targetLen || isBeginning(starts, start, end, matchEnd))
+  result._score = calculateScore(matches, searchLen, targetLen, strict, end - start, isSubstring, substringStart, substringEnd)
+  let indexes = result._indexes
+  for(let i = 0; i < searchLen; i++) indexes[i] = matches[i]
+  indexes._len = searchLen
+  return result
 }
 
-function mergePartScores(length) {
-  for(let i = 0; i < length; i++) {
-    let partial = partials[i]
-    let best = spaceScores[i]
-    if(partial > -1000 && best > -INF) best = Math.max(best, (best + partial) / 4)
-    spaceScores[i] = Math.max(best, partial)
+// Walk packed starts in order. Only backtracking needs a binary search.
+function matchStrict(points, lower, beginnings, start, end, pair) {
+  let matched = 0, units = 0
+  // Without a word-start substring, both letters must start words. No backtracking needed.
+  if(pair) {
+    for(let b = start; b < end; b++) {
+      let i = beginnings[b]
+      if(lower.charCodeAt(i) !== points[matched].charCodeAt(0)) continue
+      strictMatch[matched++] = i
+      if(matched === 2) return true
+    }
+    return false
   }
+  let cursor = start
+  let backtracks = 0
+  while(cursor < end) {
+    let i = beginnings[cursor++]
+    if(cursor < end && lower.charCodeAt(i) !== points[matched].charCodeAt(0)) continue
+    while(lower.codePointAt(i) === points[matched].codePointAt(0)) {
+      strictMatch[units++] = i++
+      if(points[matched++].length === 2) strictMatch[units++] = i++
+      if(matched === points.length) return true
+    }
+    while(cursor < end && beginnings[cursor] <= i) cursor++
+    while(cursor === end) {
+      if(!matched || ++backtracks > 200) return false
+      units -= points[--matched].length
+      cursor = lowerBound(beginnings, start, end, strictMatch[units] + 1)
+    }
+  }
+  return false
 }
 
-function appendIndexes(indexes, additions) {
-  let length = indexes.len
-  outer: for(let i = 0; i < additions.length; i++) {
-    let index = additions[i]
-    for(let j = 0; j < length; j++) if(indexes[j] === index) continue outer
-    indexes[length++] = index
-  }
-  indexes.len = length
-}
-
-function mergeScores(results, length) {
-  let total = -INF
-  for(let i = 0; i < length; i++) {
-    let score = results[i]._score
-    if(score > -1000 && total > -INF) total = Math.max(total, (total + score) / 4)
-    if(score > total) total = score
-  }
-  return total
-}
+// Scoring
+let normalizeScore = value => value === -INF ? 0 : value > 1 ? value : Math.E ** (((-value + 1) ** .04307 - 1) * -2)
+let denormalizeScore = value => value === 0 ? -INF : value > 1 ? value : 1 - Math.pow(Math.log(value) / -2 + 1, 1 / .04307)
+let GOOD_PART_SCORE = denormalizeScore(.5)
 
 function calculateScore(matches, searchLen, targetLen, strict, beginningLen, substring, substringStart, substringEnd) {
   let score = 0
@@ -725,9 +627,7 @@ function calculateScore(matches, searchLen, targetLen, strict, beginningLen, sub
   }
   let unmatchedDistance = matches[searchLen - 1] - matches[0] - (searchLen - 1)
   score -= (12 + unmatchedDistance) * groups
-  if(matches[0] !== 0) score -= matches[0] * matches[0] * .2
-  if(!strict) score *= 1000
-  else if(beginningLen > 24) score *= (beginningLen - 24) * 10
+  score = positionScore(matches[0], strict, beginningLen, score)
 
   let lengthPenalty = (targetLen - searchLen) / 2
   score -= lengthPenalty
@@ -735,61 +635,126 @@ function calculateScore(matches, searchLen, targetLen, strict, beginningLen, sub
   if(substring) score /= substringBonus
   if(substringStart) score /= substringBonus
   score -= lengthPenalty
-  return substringEnd ? score + Math.min(4, -score / 2) : score
+  return substringEnd ? rewardBoundary(score) : score
 }
 
-function algorithmSpaces(search, target, partial) {
+// Keep the maximum possible bonus in scoreCeiling in sync with scoring.
+function rewardBoundary(score) {
+  return score + Math.min(4, -score * .8)
+}
+
+function scoreCeiling(searchLen, targetLen) {
+  let lengthPenalty = (targetLen - searchLen) / 2
+  let bonus = 1 + searchLen * searchLen
+  let score = -lengthPenalty - lengthPenalty / (bonus * bonus)
+  return rewardBoundary(score)
+}
+
+
+// Multi-word matching
+const REVERSE_PENALTY = 3
+
+function isLetter(part) {
+  let code = part._code
+  return part._lower.length === 1 && code >= 97 && code <= 122
+}
+
+// For two initials only the boundary following the first hit can change.
+function matchLetterPair(result, search, target, snapshot, row) {
+  let lower = target._targetLower
+  let a = search._parts[0], b = search._parts[1]
+  let starts = snapshot ? snapshot._beginnings : getBeginnings(target)
+  let start = snapshot ? snapshot._offsets[row] : 0
+  let end = snapshot ? snapshot._offsets[row + 1] : target._beginningsLen
+  let mask = snapshot ? snapshot._wordFlags[row] : -1
+  let x = mask & a._bitflags ? firstBeginning(lower, a._code, starts, start, end) + 1 : 0
+  let y = mask & b._bitflags ? firstBeginning(lower, b._code, starts, start, end) + 1 : 0
+  let first = x ? x - 1 : lower.indexOf(a._lower)
+  let split = first + 1
+  if((!y || split < y - 1) && lower.charCodeAt(split) === b._code) y = split + 1
+  let second = y ? y - 1 : lower.indexOf(b._lower)
+  let count = end - start
+  let extra = count >= 24 && split < lower.length && !isBeginning(starts, start, end, split) ? 1 : 0
+  let score = letterPartScore(first, x, lower.length, count) / 2
+  score += letterPartScore(second, y, lower.length, count + extra) / 2
+  if(second < first) score -= (first - second) * REVERSE_PENALTY
+
+  if(target._bitflags & SPACE_BIT) {
+    let spaced = matchSequence(result, search, target, starts, start, end, -INF, snapshot, row)
+    if(spaced && spaced._score > score) return spaced
+  }
+  let indexes = result._indexes
+  indexes[0] = first
+  indexes[1] = second
+  indexes._len = 2
+  result._score = score
+  return result
+}
+
+function letterPartScore(i, strict, length, count) {
+  let score = positionScore(i, strict, count)
+  let penalty = (length - 1) / 2
+  return score - penalty - penalty
+}
+
+function matchParts(result, search, target, partial, starts, start, end) {
+  // Packed rows can check the first term as they score it. Keep the
+  // full precheck before materializing word starts on raw targets.
+  if(!partial) for(let i = starts ? 1 : 0; i < search._parts.length; i++) {
+    let part = search._parts[i]
+    if(part._lower.length > 1 && !matchSimple(part, target._targetLower)) return null
+  }
+  if(!starts) {
+    starts = getBeginnings(target)
+    end = target._beginningsLen
+  }
+  let words = starts, base = start
+  let count = end - start
   let seenLen = 0
   let generation = ++seenGeneration
   let score = 0
-  let result = null
   let previousFirst = 0
-  let searches = search.parts
-  let changesLen = 0
+  let searches = search._parts
   let matched = false
-
   for(let i = 0; i < searches.length; i++) {
     partials[i] = -INF
-    if(partial) (partIndexes[i] ||= []).length = 0
-    result = algorithm(searches[i], target, false, false, changesLen !== 0, false)
-    if(result === null) {
-      if(partial) continue
-      resetBeginnings(target, changesLen)
+    if(partial) partIndexes[i] ||= []
+    let part = searches[i]
+    if((part._bitflags & target._bitflags) !== part._bitflags || !matchSequence(result, part, target, words, base, base + count)) {
+      if(partial) {
+        partIndexes[i].length = 0
+        continue
+      }
       return null
     }
     matched = true
 
-    if(i < searches.length - 1) {
-      let indexes = result._indexes
-      let consecutive = true
-      for(let j = 0; j < indexes.len - 1; j++) if(indexes[j + 1] - indexes[j] !== 1) {
-        consecutive = false
-        break
-      }
-      if(consecutive) {
-        let beginning = indexes[indexes.len - 1] + 1
-        let previous = target._nextBeginningIndexes[beginning - 1]
-        for(let j = beginning - 1; j >= 0 && target._nextBeginningIndexes[j] === previous; j--) {
-          target._nextBeginningIndexes[j] = beginning
-          changes[changesLen * 2] = j
-          changes[changesLen * 2 + 1] = previous
-          changesLen++
+    // A contiguous match opens a new word for subsequent parts.
+    let hits = result._indexes
+    let split = hits[hits._len - 1] + 1
+    if(i + 1 < searches.length && split - hits[0] === hits._len && split < target._targetLower.length) {
+      let at = lowerBound(words, base, base + count, split) - base
+      if(at === count || words[base + at] !== split) {
+        // Copy only on the first split; the full phrase needs the originals.
+        if(words !== partStarts) {
+          for(let j = 0; j < count; j++) partStarts[j] = words[base + j]
+          words = partStarts
+          base = 0
         }
+        for(let j = count; j > at; j--) partStarts[j] = partStarts[j - 1]
+        partStarts[at] = split
+        count++
       }
     }
 
-    if(partial) {
-      let indexes = partIndexes[i]
-      indexes.length = result._indexes.len
-      for(let j = 0; j < indexes.length; j++) indexes[j] = result._indexes[j]
-    }
+    if(partial) copyIndexes(partIndexes[i], hits, hits._len)
     let partScore = result._score / searches.length
     score += partScore
     partials[i] = partScore
-    if(result._indexes[0] < previousFirst) score -= (previousFirst - result._indexes[0]) * 2
+    if(result._indexes[0] < previousFirst) score -= (previousFirst - result._indexes[0]) * REVERSE_PENALTY
     previousFirst = result._indexes[0]
 
-    if(!partial) for(let j = 0; j < result._indexes.len; j++) {
+    if(!partial) for(let j = 0; j < result._indexes._len; j++) {
       let index = result._indexes[j]
       if(seenAt[index] === generation) continue
       seenAt[index] = generation
@@ -798,10 +763,9 @@ function algorithmSpaces(search, target, partial) {
   }
 
   if(partial && !matched) return null
-  resetBeginnings(target, changesLen)
 
   if(target._bitflags & SPACE_BIT) {
-    let spacedResult = algorithm(search, target, true)
+    let spacedResult = matchSequence(result, search, target, starts, start, end)
     if(spacedResult !== null && spacedResult._score > score) {
       if(partial) {
         let searchFrom = 0
@@ -809,19 +773,16 @@ function algorithmSpaces(search, target, partial) {
           partials[i] = spacedResult._score / searches.length
           let part = searches[i]._lower
           let searchI = search._lower.indexOf(part, searchFrom)
-          let indexes = partIndexes[i]
-          indexes.length = part.length
-          for(let j = 0; j < part.length; j++) indexes[j] = spacedResult._indexes[searchI + j]
+          copyIndexes(partIndexes[i], spacedResult._indexes, part.length, searchI)
           searchFrom = searchI + part.length
         }
-        if(spacedResult._score < GOOD_PART_SCORE) spacedResult._indexes.len = 0
+        if(spacedResult._score < GOOD_PART_SCORE) spacedResult._indexes._len = 0
       }
       return spacedResult
     }
   }
 
   if(partial) {
-    result = target
     let targetLower = target._targetLower
     for(let i = 1; i < searches.length; i++) {
       let previous = partIndexes[i - 1]
@@ -837,31 +798,26 @@ function algorithmSpaces(search, target, partial) {
       indexes.length = part.length
       for(let j = 0; j < part.length; j++) indexes[j] = at + j
     }
-    result._indexes.len = 0
+    result._indexes._len = 0
     for(let i = 0; i < searches.length; i++) if(partials[i] * searches.length >= GOOD_PART_SCORE) {
       appendIndexes(result._indexes, partIndexes[i])
     }
   } else {
     for(let i = 0; i < seenLen; i++) result._indexes[i] = seen[i]
-    result._indexes.len = seenLen
+    result._indexes._len = seenLen
   }
   result._score = score
   return result
 }
 
-function resetBeginnings(target, changesLen) {
-  for(let i = changesLen - 1; i >= 0; i--) {
-    target._nextBeginningIndexes[changes[i * 2]] = changes[i * 2 + 1]
-  }
-}
-
-
+// Snapshots
 class SnapshotTargets {
   constructor(targets, options) {
     this._mode = options?.keys ? 2 : options?.key ? 1 : 0
-    this._keys = this._mode === 2 ? options.keys.slice() : [options?.key]
+    if(this._mode) this._getters = (this._mode === 2 ? options.keys : [options.key]).map(makeGetter)
     this._input = targets.slice()
     this._index = 0
+    this._rules = rules
     this._done = false
     this._error = null
     this._scheduled = null
@@ -872,73 +828,84 @@ class SnapshotTargets {
 
   _schedule() {
     if(this._scheduled !== null) return
-    this._scheduled = scheduleTask(deadline => {
+    this._scheduled = scheduleTask(() => {
       this._scheduled = null
-      this._run(deadline)
+      this._run(false)
     })
-  }
-
-  _cancel() {
-    if(this._scheduled !== null) this._scheduled()
-    this._scheduled = null
   }
 
   _initialize() {
     if(this._targets) return
-    let keysLength = this._mode === 2 ? this._keys.length : 1
+    let keysLength = this._getters?.length ?? 1
     let valueCount = this._input.length * keysLength
     let rowCount = this._input.length
     this._targets = new Array(valueCount)
-    this._first = new Uint16Array(valueCount * 26)
+    this._lowers = new Array(valueCount)
+    this._flags = new Int32Array(valueCount)
+    this._value = new Prepared('', this._rules)
+    this._wordFlags = new Uint32Array(valueCount)
     this._offsets = new Uint32Array(valueCount + 1)
-    this._buildingBeginnings = []
-    this._rowCount = rowCount
-    this._rowWords = rowCount + 31 >> 5
-    this._rowBits = new Uint32Array(this._rowWords * 32)
+    // Steam titles average just over eight starts, UE4 paths about five.
+    // Grow for denser data and trim excess capacity on completion.
+    this._beginnings = new Uint8Array(Math.max(64, valueCount * 9))
+    this._used = 0
+    this._hits = new Uint32Array(rowCount + 31 >> 5)
+    this._rowBits = new Uint32Array(this._hits.length * 32)
     this._rows = new Uint32Array(rowCount)
-    this._lastRowsLen = 0
-    this._matchedRowsLen = 0
     this._lastQuery = null
-    this._candidateRows = null
-    this._candidateLength = rowCount
     this._history = []
-    if(this._mode) {
-      this._objects = this._input
-      this._getters = this._keys.map(makeGetter)
-    }
-    if(this._mode === 2) {
-      this._keysLength = keysLength
-      this._bitflags = new Int32Array(rowCount)
-    }
+    if(this._mode) this._objects = this._input
+    if(this._mode === 2) this._keysLength = keysLength
   }
 
-  _run(deadline) {
-    if(this._done || this._error) return
+  // One transient view over the columns. Only strings escape into results.
+  _at(i) {
+    let text = this._targets[i]
+    if(text === undefined) return noTarget
+    let t = this._value
+    t.target = text
+    t._targetLower = this._lowers[i]
+    t._bitflags = this._flags[i]
+    t._starts = t._beginningsLen = 0
+    t._single = 0xd800
+    return t
+  }
+
+  _run(sync) {
+    if(this._done) return
     let end = Date.now() + 4
-    let hasTime = () => deadline && !deadline.didTimeout ? deadline.timeRemaining() > 1 : Date.now() < end
     try {
       this._initialize()
-      do this._prepareOne()
-      while(this._index < this._input.length && hasTime())
-      if(this._index === this._input.length) this._complete()
-      else this._schedule()
+      if(sync) {
+        while(this._index < this._input.length) this._prepareOne()
+      } else {
+        while(this._index < this._input.length) {
+          this._prepareOne()
+          // Amortize clock reads for plain strings. Custom getters can be
+          // expensive, so check after every object.
+          if(this._index < this._input.length &&
+            (this._mode || !(this._index & 15) || this._targets[this._index - 1]?.length > 1024) &&
+            Date.now() >= end) return this._schedule()
+        }
+      }
+      this._complete()
     } catch(error) {
       this._error = error
       this._done = true
+      if(sync) throw error
     }
   }
 
-  _indexRow(row, bitflags) {
-    let flags = bitflags >>> 0
+  _indexRow(row, flags) {
     let word = row >> 5
     let mask = 1 << (row & 31)
-    let words = this._rowWords
+    let words = this._hits.length
     let bits = this._rowBits
     while(flags) {
       let lowest = flags & -flags
       let bit = 31 - Math.clz32(lowest)
       bits[bit * words + word] |= mask
-      flags = (flags & flags - 1) >>> 0
+      flags &= flags - 1
     }
   }
 
@@ -950,153 +917,120 @@ class SnapshotTargets {
     let bitflags = 0
 
     for(let k = 0; k < keysLength; k++) {
-      let value = mode === 0 ? obj
-        : this._getters[k] === null ? obj[this._keys[k]] : this._getters[k](obj)
+      let value = mode === 0 ? obj : this._getters[k](obj)
       let row = mode === 2 ? i * keysLength + k : i
-      let prepared = this._targets[row] = value ? prepTarget(value) : noTarget
-      if(prepared !== noTarget) indexBeginnings(prepared, this._first, row, this._buildingBeginnings)
-      this._offsets[row + 1] = this._buildingBeginnings.length
-      bitflags |= prepared._bitflags
+      if(value) {
+        let text = this._targets[row] = targetText(value)
+        this._value._bitflags = 0
+        let mapped = remapChars(text, this._rules, this._value)
+        let lower = this._lowers[row] = fold(mapped)
+        let flags = lower.length >= 65535 ? getBitflags(lower) : indexBeginnings(mapped, lower, this, row)
+        this._flags[row] = flags | this._value._bitflags
+        bitflags |= flags
+      }
+      this._offsets[row + 1] = this._used
     }
 
-    if(mode === 2) this._bitflags[i] = bitflags
     this._indexRow(i, bitflags)
   }
 
   _complete() {
-    this._beginnings = Uint16Array.from(this._buildingBeginnings)
-    this._buildingBeginnings = this._input = this._getters = this._keys = null
+    if(this._beginnings.length > 4096 && this._used < this._beginnings.length * .75) this._beginnings = this._beginnings.slice(0, this._used)
+    this._input = this._getters = null
     this._done = true
   }
 
-  _bitOffsets(bitflags) {
+  _matchRows(query) {
+    // Hits precede callbacks, limits and thresholds. Extending a term or
+    // adding one requires all prior terms, even across different keys.
+    // Splitting on whitespace can reinterpret tabs.
+    let previous = this._lastQuery
+    this._lastQuery = null // A throwing callback must not publish partial hits.
+    let reuse = previous && query._lower.startsWith(previous._lower)
+      && (!query._hasSpace || previous._hasSpace || !/\s/.test(previous._lower))
+    let bits = this._rowBits
+    let words = this._hits.length
+    let flags = reuse ? query._bitflags & ~previous._bitflags : query._bitflags
     let offsetsLen = 0
-    let words = this._rowWords
-    for(let bit = 0; bit < 32; bit++) if(bitflags & 1 << bit) candidateBitOffsets[offsetsLen++] = bit * words
-    return offsetsLen
-  }
-
-  _matchRows(bitflags, fill = false, stop = INF) {
-    let offsetsLen = this._bitOffsets(bitflags)
-    if(!offsetsLen) {
-      if(fill) {
-        this._candidateRows = null
-        this._candidateLength = this._rowCount
-      }
-      return this._rowCount
+    while(flags) {
+      candidateBitOffsets[offsetsLen++] = (31 - Math.clz32(flags & -flags)) * words
+      flags &= flags - 1
     }
 
-    let bits = this._rowBits
-    let words = this._rowWords
     let rowsLen = 0
     for(let word = 0; word < words; word++) {
-      let matches = bits[candidateBitOffsets[0] + word]
-      for(let i = 1; i < offsetsLen && matches; i++) matches &= bits[candidateBitOffsets[i] + word]
-      if(!fill) {
-        rowsLen += bitCount(matches)
-        if(rowsLen >= stop) return rowsLen
-        continue
-      }
+      let matches = reuse ? this._hits[word] : bits[candidateBitOffsets[0] + word]
+      for(let i = reuse ? 0 : 1; i < offsetsLen && matches; i++) matches &= bits[candidateBitOffsets[i] + word]
       while(matches) {
         let lowest = matches & -matches
         this._rows[rowsLen++] = (word << 5) + 31 - Math.clz32(lowest)
-        matches = (matches & matches - 1) >>> 0
+        matches &= matches - 1
       }
     }
-    if(fill) {
-      this._candidateRows = this._rows
-      this._candidateLength = rowsLen
-    }
-    return rowsLen
-  }
-
-  _beginSearch(query) {
-    this._matchedRowsLen = 0
-    let previousQuery = this._lastQuery
-    let previousLength = this._lastRowsLen
-    this._lastQuery = null
-    let bitflags = query.bitflags >>> 0
-
-    if(previousQuery !== null && query._lower.startsWith(previousQuery)) {
-      let staticCount = this._matchRows(bitflags, false, previousLength)
-      if(previousLength <= staticCount) {
-        this._candidateRows = this._rows
-        this._candidateLength = previousLength
-        return
-      }
-    }
-    this._matchRows(bitflags, true)
-  }
-
-  _endSearch(query) {
-    this._lastRowsLen = this._matchedRowsLen
-    this._matchedRowsLen = 0
-    this._lastQuery = query._lower || null
-    this._candidateRows = null
-    this._candidateLength = 0
+    this._hits.fill(0)
+    this._candidateLength = rowsLen
   }
 
   _backtrack(query, options) {
     let history = this._history
-    if(history.length < 2 || options?.scoreFn || options?.threshold !== undefined) return null
+    if(!history.length || options?.scoreFn) return null
+    let threshold = options?.threshold ?? .5
     let limit = getLimit(options)
-    if(limit === INF) return null
 
-    let current = history[history.length - 1]
     let value = query._lower
-    if(current.query === value && current.limit === limit && current.results) return copyResults(current.results)
-    if(value.length >= current.query.length || !current.query.startsWith(value)) return null
-
-    let i = history.length - 2
-    while(i >= 0 && history[i].query.length > value.length) i--
+    let i = history.length - 1
+    while(i >= 0 && history[i]._lower.length > value.length) i--
     let entry = history[i]
-    if(!entry || entry.query !== value || entry.limit !== limit) return null
+    if(!entry || entry._lower !== value || entry._limit !== limit || entry._threshold !== threshold) return null
 
     history.length = i + 1
-    if(!entry.results) return null
-    this._resetSearch()
-    return copyResults(entry.results)
+    return copyResults(entry._results)
   }
 
   _remember(query, results, options) {
     let history = this._history
     let limit = getLimit(options)
-    if(options?.scoreFn || options?.threshold !== undefined || limit === INF || results.length > 256) {
+    if(options?.scoreFn || limit === INF || results.length > 256) {
       history.length = 0
       return
     }
 
     let value = query._lower
     let last = history[history.length - 1]
-    if(last && !value.startsWith(last.query)) history.length = 0
-    else if(last?.query === value && last.limit === limit) history.pop()
-    history.push({query:value, limit, results:value.length <= 32 ? copyResults(results) : null})
-  }
-
-  _resetSearch() {
-    this._lastQuery = null
-    this._lastRowsLen = this._matchedRowsLen = this._candidateLength = 0
-    this._candidateRows = null
+    if(last && !value.startsWith(last._lower)) history.length = 0
+    else if(last?._lower === value) history.pop()
+    if(value.length <= 32) history.push({_lower:value, _limit:limit, _threshold:options?.threshold ?? .5, _results:copyResults(results)})
   }
 
   _finish() {
     if(this._error) throw this._error
     if(this._done) return
-    this._cancel()
-    try {
-      this._initialize()
-      while(this._index < this._input.length) this._prepareOne()
-      this._complete()
-    } catch(error) {
-      this._error = error
-      this._done = true
-      throw error
-    }
+    this._scheduled?.()
+    this._scheduled = null
+    this._run(true)
   }
 }
 
+function scheduleTask(run) {
+  let id
+  if(typeof setImmediate === 'function') {
+    id = setImmediate(run)
+    return () => typeof clearImmediate === 'function' && clearImmediate(id)
+  }
+  // Yield to input and rendering without waiting for another idle period
+  // (often 50 ms) or incurring the nested timer clamp.
+  if(typeof MessageChannel === 'function') {
+    let {port1, port2} = new MessageChannel()
+    let close = () => { port1.close(); port2.close() }
+    port1.onmessage = () => { close(); run() }
+    port2.postMessage(null)
+    return close
+  }
+  id = setTimeout(run)
+  return () => clearTimeout(id)
+}
+
 function copyResult(result) {
-  if(result === noTarget) return noTarget
   if(result instanceof KeysResult) {
     let copy = result.map(copyResult)
     copy.obj = result.obj
@@ -1104,11 +1038,8 @@ function copyResult(result) {
     if(result._partWinners) copy._partWinners = true
     return copy
   }
-  let copy = materialize(result, result.obj)
+  let copy = new Result(result.target, result.obj, result)
   if(result._bestKeyScore !== undefined) copy._bestKeyScore = result._bestKeyScore
-  let indexes = result._indexes
-  copy._indexes = indexes.slice(0, indexes.len ?? indexes.length)
-  copy._indexes.len = copy._indexes.length
   return copy
 }
 
@@ -1118,244 +1049,196 @@ function copyResults(results) {
   return copies
 }
 
+// Preparation and caching
+class Prepared {
+  constructor(target, policy) {
+    this.target = target
+    if(policy) this._rules = policy
+    this._bitflags = 0
+    let lower = this._targetLower = fold(remapChars(target, policy, this))
+    this._bitflags |= getBitflags(lower)
+    this._wordFlags = -1 // Allow every letter until we scan word starts.
+    this._starts = 0
+    this._beginningsLen = 0
+    // An unpaired surrogate cannot be a single-character query.
+    this._single = 0xd800
+  }
+}
+
+let isPrepared = value => typeof value === 'object' && typeof value?._bitflags === 'number'
+
+function targetText(target) {
+  if(typeof target === 'string') return target
+  if(typeof target === 'number') return '' + target
+  return isPrepared(target) ? target.target : ''
+}
+
 function prepTarget(target) {
-  if(isPrepared(target)) target = target.target
-  else if(typeof target === 'number') target = '' + target
-  else if(typeof target !== 'string') target = ''
-  let info = lowerInfo(target)
-  return newResult(target, -INF, null, info._lower, info.lowerCodes, info.bitflags)
+  return new Prepared(targetText(target), rules)
 }
 
 function prepQuery(search) {
   if(typeof search === 'number') search = '' + search
   else if(typeof search !== 'string') search = ''
-  search = remapChars(search).trim()
-  let info = lowerInfoRemapped(search)
-  info.bitflags &= ~SPACE_BIT
-  info.parts = info.hasSpace ? [...new Set(info._lower.split(/\s+/))].map(prepQuery) : []
+  let info = queryInfo(fold(remapChars(search, rules).trim()))
+  // Parts are already normalized. Reapplying custom mappings can change
+  // their meaning or even recursively introduce more spaces.
+  info._parts = []
+  if(info._hasSpace) {
+    info._parts = [...new Set(info._lower.split(/\s+/))].map(queryInfo)
+    info._bitflags = 0
+    for(let part of info._parts) info._bitflags |= part._bitflags
+  }
   return info
 }
 
-function getPrepared(target) {
-  if(target.length > 999) return prepTarget(target)
-  let prepared = targetCache.get(target)
-  if(prepared === undefined) targetCache.set(target, prepared = prepTarget(target))
-  return prepared
+function queryInfo(lower) {
+  // In Unicode mode the range matches only unpaired surrogates.
+  if(/[\ud800-\udfff]/u.test(lower)) lower = ''
+  let code = lower.charCodeAt(0)
+  let bitflags = getBitflags(lower)
+  return {_points:[...lower], _code:code, _firstFlag:charFlag(code), _bitflags:bitflags, _hasSpace: !!(bitflags & SPACE_BIT), _lower: lower}
 }
 
-function getQuery(search) {
-  if(search.length > 999) return prepQuery(search)
-  let prepared = searchCache.get(search)
-  if(prepared === undefined) {
-    if(searchCache.size >= 512) searchCache.clear()
-    searchCache.set(search, prepared = prepQuery(search))
+
+function positionalCache(targets, width) {
+  if(targets.length < 512 || !Array.isArray(targets)) return
+  let cache = arrayCache.get(targets)
+  let length = targets.length * width
+  if(!cache) arrayCache.set(targets, cache = new Array(length))
+  else cache.length = length
+  return cache
+}
+
+// Share repeating fields and queries without pinning old collections.
+function cached(value, cache, prepare, limit) {
+  if(value.length > 999) return prepare(value)
+  let prepared = cache.get(value)
+  if(!prepared) {
+    if(cache.size >= limit) cache.clear()
+    cache.set(value, prepared = prepare(value))
   }
   return prepared
 }
 
-function scanBeginnings(prepared, visit) {
-  let target = remapChars(prepared.target)
-  let wasUpper = false
-  let wasAlnum = false
-  let count = 0
+function getPrepared(target) { return cached(target, targetCache, prepTarget, 8192) }
+function getQuery(search) { return cached(search, searchCache, prepQuery, 512) }
 
+// Word boundaries
+
+// Separator 0, lowercase 1, uppercase 2, number or uncased letter 3,
+// continuation 4, ideograph 5. Only non-ASCII scalars need Unicode tests.
+const classes = new Uint8Array(128)
+classes.fill(3, 48, 58)
+classes.fill(2, 65, 91)
+classes.fill(1, 97, 123)
+
+let kinds
+function unicodeKind(target, i) {
+  let code = target.codePointAt(i)
+  if(code === undefined) return 0
+  if(code >= 0xdc00 && code <= 0xdfff) return 4
+  if(!kinds) kinds = new Uint8Array(65536)
+  if(kinds[code]) return kinds[code] - 1
+  let char = String.fromCodePoint(code)
+  let kind = /\p{Ideographic}/u.test(char) ? 5
+    : /[\p{Lu}\p{Lt}]/u.test(char) ? 2
+    : /\p{Ll}/u.test(char) ? 1
+    : /[\p{L}\p{N}]/u.test(char) ? 3
+    : /\p{M}/u.test(char) ? 4 : 0
+  if(code < 65536) kinds[code] = kind + 1
+  return kind
+}
+
+function startsWord(target, i, kind, previous, before) {
+  // Ideographs can start a match without separating the following letter.
+  if(!previous || !kind || kind === 5) return true
+  if(kind !== 2) return false
+  if(previous !== 2) return true
+  // A capital after at least two capitals can start a word: HTTP|Server.
+  if(before !== 2) return false
+  let next = i + (target.codePointAt(i) > 0xffff ? 2 : 1)
+  return (classes[target.charCodeAt(next)] ?? unicodeKind(target, next)) === 1
+}
+
+// Expand short masks into shared scratch; only the first _beginningsLen
+// entries are live. Longer titles keep their own list after the first walk.
+let expanded = new Array(31)
+function getBeginnings(target) {
+  let starts = target._starts
+  if(!starts) {
+    scanBeginnings(target)
+    starts = target._starts
+  }
+  if(typeof starts !== 'number') return starts
+  let count = 0
+  while(starts) {
+    expanded[count++] = 31 - Math.clz32(starts & -starts)
+    starts &= starts - 1
+  }
+  return expanded
+}
+
+function scanBeginnings(prepared, searchCode) {
+  let target = remapChars(prepared.target, prepared._rules)
+  let first = -1
+  let flags = 0
+  let mask = 0
+  let starts
+  let compact = target.length <= 31
+  if(searchCode === undefined && !compact) starts = prepared._starts = new Array(prepared._beginningsLen || 0)
+  let previous = 0, before = 0
+  let count = 0
   for(let i = 0; i < target.length; i++) {
-    let code = target.charCodeAt(i)
-    let upper = code >= 65 && code <= 90
-    let alnum = upper || code >= 97 && code <= 122 || code >= 48 && code <= 57
-    let beginning = upper && !wasUpper || !wasAlnum || !alnum
-    wasUpper = upper
-    wasAlnum = alnum
+    let kind = classes[target.charCodeAt(i)] ?? unicodeKind(target, i)
+    let beginning = kind !== 4 && startsWord(target, i, kind, previous, before)
+    if(kind !== 4) { before = previous; previous = kind }
     if(beginning) {
       count++
-      visit(i)
+      let code = prepared._targetLower.charCodeAt(i)
+      flags |= charFlag(code)
+      mask |= 1 << i
+      if(starts) starts[count - 1] = i
+      else if(first === -1 && code === searchCode) first = i
     }
   }
+  prepared._wordFlags = flags
+  if(compact) prepared._starts = mask
   prepared._beginningsLen = count
+  return first
 }
 
-function indexBeginnings(prepared, firstTable, row, packed) {
-  if(prepared.target.length >= 65535) return
-  let target = remapChars(prepared.target)
-  let lowerCodes = prepared._targetLowerCodes
-  let offset = row * 26
-  let wasUpper = false
-  let wasAlnum = false
-  let count = 0
-
+function indexBeginnings(target, lower, snapshot, row) {
+  let wordFlags = 0
+  let packed = snapshot._beginnings
+  let used = snapshot._used
+  // Most titles fit in byte offsets. Widen once for longer fields.
+  let needed = used + target.length
+  let widen = target.length > 256 && packed instanceof Uint8Array
+  if(widen || needed > packed.length) {
+    let Type = widen ? Uint16Array : packed.constructor
+    packed = new Type(Math.max(needed, packed.length * (widen ? 1 : 2)))
+    packed.set(snapshot._beginnings)
+    snapshot._beginnings = packed
+  }
+  let flags = 0
+  let previous = 0, before = 0
   for(let i = 0; i < target.length; i++) {
     let code = target.charCodeAt(i)
-    let upper = code >= 65 && code <= 90
-    let alnum = upper || code >= 97 && code <= 122 || code >= 48 && code <= 57
-    let beginning = upper && !wasUpper || !wasAlnum || !alnum
-    wasUpper = upper
-    wasAlnum = alnum
-    if(!beginning) continue
-
-    count++
-    packed.push(i)
-    code = lowerCodes[i]
-    if(code >= 97 && code <= 122) {
-      let slot = offset + code - 97
-      if(firstTable[slot] === 0) firstTable[slot] = i + 1
+    let kind = classes[code] ?? unicodeKind(target, i)
+    let flag = code < 128 ? asciiFlags[code] : charFlag(lower.charCodeAt(i))
+    flags |= flag
+    if(kind === 4) continue
+    if(startsWord(target, i, kind, previous, before)) {
+      packed[used++] = i
+      wordFlags |= flag
     }
+    before = previous
+    previous = kind
   }
-  prepared._beginningsLen = count
-}
-
-function prepareSingleMatch(prepared, searchCode, fallbackIndex) {
-  let matchI = fallbackIndex
-  let strict = false
-  scanBeginnings(prepared, i => {
-    if(!strict && searchCode === prepared._targetLowerCodes[i]) {
-      matchI = i
-      strict = true
-    }
-  })
-  prepared._singleMatchCode = searchCode
-  prepared._singleMatchIndex = matchI
-  prepared._singleMatchStrict = strict
-}
-
-function makeBeginnings(prepared) {
-  let beginnings = []
-  scanBeginnings(prepared, i => beginnings.push(i))
-  return beginnings
-}
-
-function makeNextBeginnings(prepared) {
-  let next = []
-  let fill = 0
-  scanBeginnings(prepared, i => {
-    for(; fill < i; fill++) next[fill] = i
-  })
-  for(; fill < prepared.target.length; fill++) next[fill] = prepared.target.length
-  return next
-}
-
-function remapCharacter(char) {
-  let remapped = remappings[char]
-  if(remapped !== undefined) return remapped
-  if(char.charCodeAt(0) < 128) return char
-  remapped = char.normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
-  return remapped.length === 1 ? remapped : char
-}
-
-function remapChars(value) {
-  if(customAsciiRemappings) return value.replace(/[\s\S]/g, remapCharacter)
-  return /[^\x00-\x7F]|[\\"`]/.test(value) ? value.replace(/[^\x00-\x7F]|[\\"`]/g, remapCharacter) : value
-}
-
-function lowerInfo(value) {
-  return lowerInfoRemapped(remapChars(value))
-}
-
-function lowerInfoRemapped(value) {
-  let lower = value.toLowerCase()
-  let lowerCodes = []
-  let bitflags = 0
-  let hasSpace = false
-
-  for(let i = 0; i < lower.length; i++) {
-    let code = lowerCodes[i] = lower.charCodeAt(i)
-    if(code === 32) {
-      hasSpace = true
-      bitflags |= SPACE_BIT
-      continue
-    }
-    let bit = code >= 97 && code <= 122 ? code - 97
-      : code >= 48 && code <= 57 ? 26
-      : code <= 127 ? 30 : 31
-    bitflags |= 1 << bit
-  }
-  return {lowerCodes, bitflags, hasSpace, _lower: lower}
-}
-
-
-class Result {
-  get ['indexes']() { return this._indexes.slice(0, this._indexes.len).sort((a, b) => a - b) }
-  set ['indexes'](value) { this._indexes = value }
-  ['highlight'](open, close, threshold) { return highlight(this, open, close, threshold) }
-  get ['score']() { return normalizeScore(this._score) }
-}
-
-class KeysResult extends Array {
-  get ['score']() { return normalizeScore(this._score) }
-}
-
-function newResult(target, score = -INF, obj = null, lower = '', lowerCodes = null, bitflags = 0) {
-  let result = new Result()
-  result.target = target
-  result.obj = obj
-  result._score = score
-  result._indexes = []
-  result._targetLower = lower
-  result._targetLowerCodes = lowerCodes
-  result._nextBeginningIndexes = null
-  result._beginnings = null
-  result._beginningsLen = 0
-  result._singleMatchCode = result._singleMatchIndex = -1
-  result._singleMatchStrict = false
-  result._bitflags = bitflags
-  return result
-}
-
-function materialize(prepared, obj = null) {
-  let result = new Result()
-  result.target = prepared.target
-  result.obj = obj
-  result._score = prepared._score
-  result._indexes = prepared._indexes
-  return result
-}
-
-function markBestKeyScore(result) {
-  let best = -INF
-  for(let i = 0; i < result.length; i++) if(result[i] !== noTarget && result[i]._score > best) best = result[i]._score
-  for(let i = 0; i < result.length; i++) if(result[i] !== noTarget) result[i]._bestKeyScore = best
-  return result
-}
-
-function captureKeysResult(matches, keysLength, obj, score, partWinners = false) {
-  let result = new KeysResult(keysLength)
-  for(let k = 0; k < keysLength; k++) result[k] = matches[k]
-  result.obj = obj
-  result._score = score
-  if(partWinners) result._partWinners = true
-  return result
-}
-
-let normalizeScore = value => value === -INF ? 0 : value > 1 ? value : Math.E ** (((-value + 1) ** .04307 - 1) * -2)
-let denormalizeScore = value => value === 0 ? -INF : value > 1 ? value : 1 - Math.pow(Math.log(value) / -2 + 1, 1 / .04307)
-let GOOD_PART_SCORE = denormalizeScore(.5)
-let isPrepared = value => typeof value === 'object' && typeof value?._bitflags === 'number'
-
-function makeGetter(key) {
-  if(typeof key === 'function') return key
-  let path = Array.isArray(key) ? key
-    : typeof key === 'string' && key.includes('.') ? key.split('.') : null
-  if(path === null) return null
-  return obj => {
-    if(path !== key) {
-      let direct = obj[key]
-      if(direct !== undefined) return direct
-    }
-    for(let i = 0; obj && i < path.length; i++) obj = obj[path[i]]
-    return obj
-  }
-}
-
-function scoreCeiling(searchLen, targetLen) {
-  let lengthPenalty = (targetLen - searchLen) / 2
-  let bonus = 1 + searchLen * searchLen
-  let score = -lengthPenalty - lengthPenalty / (bonus * bonus)
-  return score + Math.min(4, -score / 2)
-}
-
-function bitCount(value) {
-  value -= value >>> 1 & 0x55555555
-  value = (value & 0x33333333) + (value >>> 2 & 0x33333333)
-  return ((value + (value >>> 4) & 0x0F0F0F0F) * 0x01010101 >>> 24)
+  snapshot._wordFlags[row] = wordFlags
+  snapshot._used = used
+  return flags
 }
 
 function lowerBound(values, start, end, value) {
@@ -1367,105 +1250,257 @@ function lowerBound(values, start, end, value) {
   return start
 }
 
-function nextBeginning(indexes, start, end, index, targetLen) {
-  let next = lowerBound(indexes, start, end, index + 1)
-  return next < end ? indexes[next] : targetLen
-}
-
 function isBeginning(indexes, start, end, index) {
   let found = lowerBound(indexes, start, end, index)
   return found < end && indexes[found] === index
 }
 
-function getLimit(options) {
-  return (options?.limit ?? 10) || INF
-}
+// Character normalization
+const ignored = /[\u0300-\u036f\ufe0e\ufe0f]/
+const special = /[^\x00-\x7f]|[\\"\x60]/
+let cachedCount = 0
 
-function scheduleTask(run) {
-  let id
-  if(typeof requestIdleCallback === 'function') {
-    id = requestIdleCallback(run, {timeout: 100})
-    return () => typeof cancelIdleCallback === 'function' && cancelIdleCallback(id)
-  }
-  if(typeof setImmediate === 'function') {
-    id = setImmediate(run)
-    return () => typeof clearImmediate === 'function' && clearImmediate(id)
-  }
-  id = setTimeout(run)
-  return () => clearTimeout(id)
-}
-
-function createHeap() {
-  let items = []
-  let length = 0
-
-  function down() {
-    let index = 0
-    let item = items[0]
-    for(let child = 1; child < length; child = 1 + index * 2) {
-      let right = child + 1
-      index = right < length && items[right]._score < items[child]._score ? right : child
-      items[(index - 1) >> 1] = items[index]
+function builtin(char) {
+  if(!remappings) {
+    remappings = {}
+    for(let char of '"`‘’‚‛“”„‟«»‹›') remappings[char] = "'"
+    for(let char of '\\⁄∕') remappings[char] = '/'
+    for(let char of '‐–—−') remappings[char] = '-'
+    remappings['…'] = '.'
+    remappings['ı'] = 'i'
+    const letters = {ø:'o', ł:'l', đ:'d', ð:'d', ħ:'h', ŧ:'t', ß:'ss', æ:'ae', œ:'oe', ĳ:'ij'}
+    for(let [char, value] of Object.entries(letters)) {
+      remappings[char] = value
+      remappings[char === 'ß' ? 'ẞ' : char.toUpperCase()] = value.toUpperCase()
     }
-    for(let parent = (index - 1) >> 1; index > 0 && item._score < items[parent]._score; parent = (index = parent) - 1 >> 1) {
-      items[index] = items[parent]
-    }
-    items[index] = item
   }
+  let mapped = remappings[char]
+  if(mapped !== undefined) return mapped
+  if(char.charCodeAt(0) < 128 || char.length === 2) return char
+  // Historical Cyrillic lowercase variants share a capital with modern letters.
+  if(/[\u1c80-\u1c88]/.test(char)) return char.toUpperCase().toLowerCase()
 
-  return {
-    add(item) {
-      let index = length++
-      for(let parent = (index - 1) >> 1; index > 0 && item._score < items[parent]._score; parent = (index = parent) - 1 >> 1) {
-        items[index] = items[parent]
-      }
-      items[index] = item
-    },
-    poll() {
-      if(!length) return
-      let root = items[0]
-      let last = items[--length]
-      items[length] = undefined
-      if(length) {
-        items[0] = last
-        down()
-      }
-      return root
-    },
-    peek() { return length ? items[0] : undefined },
-    replaceTop(item) {
-      items[0] = item
-      down()
-    },
-    clear() { items.length = length = 0 },
+  // Preserve Greek iota subscripts before removing accents. Allow letter
+  // expansions with a multi-letter case mapping (e.g. ﬁ), not arbitrary
+  // compatibility expansions like ™, fractions, or decomposed Hangul.
+  mapped = char.normalize('NFKD').replace(/\u0345/g, 'ι').replace(/[\u0300-\u036f]/g, '')
+  if(mapped.length !== 1 && !(char.toUpperCase().length > 1 && /^\p{L}+$/u.test(mapped))) mapped = char
+  // Bound the cache even when indexing a large variety of scripts.
+  if(char.charCodeAt(0) < 4096 || cachedCount < 512) {
+    cachedCount++
+    remappings[char] = mapped
   }
+  return mapped
 }
 
+function remapCharacter(char, policy) {
+  if(ignored.test(char)) return ''
+  return policy?.[char] ?? builtin(char)
+}
 
+function remapChars(value, policy, prepared) {
+  if(!policy?.ascii && !special.test(value)) return value
+  let nfc = value.normalize()
+  // Ordinary ASCII plus ignored accents/selectors still admits the cheap
+  // deletion-only offset walk, even when NFC composed an accented letter.
+  if(prepared && nfc !== value && (policy || /[^\x00-\x7f\u0300-\u036f\ufe0e\ufe0f]/.test(value))) {
+    prepared._bitflags = PROJECT
+  }
+  return nfc.replace(policy?.ascii || /[^\x00-\x7f]|[\\"\x60]/gu, char => {
+    let mapped = remapCharacter(char, policy)
+    // Equal total lengths can hide cancelling edits. A surrogate pair
+    // mapped to two BMP letters also needs atomic source recovery.
+    if(prepared && mapped !== char && (mapped.length !== char.length || char.length === 2) && !ignored.test(char)) {
+      prepared._bitflags = PROJECT
+    }
+    return mapped
+  })
+}
+
+function fold(value) {
+  let lower = value.toLowerCase()
+  return lower.includes('ς') ? lower.replace(/ς/g, 'σ') : lower
+}
+
+// Keep just the lower-case string per target. Only queries store a code point array.
+function charFlag(code) {
+  return code < 128 ? asciiFlags[code] : 1 << 31
+}
+
+function getBitflags(lower) {
+  let flags = 0
+  for(let i = 0; i < lower.length; i++) flags |= charFlag(lower.charCodeAt(i))
+  return flags
+}
+
+// Results and index projection
+
+// Only scratch arrays have a live prefix (._len). History can share a
+// published payload: public reads copy it and the setter replaces it.
+function captureIndexes(indexes) {
+  if(indexes._len === undefined) return indexes
+  if(indexes._len === 1) return indexes[0]
+  // Reserve negative integers for two 15-bit positions (including reversed hits).
+  if(indexes._len === 2 && (indexes[0] | indexes[1]) < 32768) return ~(indexes[0] << 15 | indexes[1])
+  return indexes.slice(0, indexes._len)
+}
+
+function sortedIndexes(indexes, copy = true) {
+  if(typeof indexes === 'number') {
+    if(indexes >= 0) return [indexes]
+    let a = ~indexes >>> 15, b = ~indexes & 32767
+    return a < b ? [a, b] : [b, a]
+  }
+  let length = indexes._len ?? indexes.length
+  for(let i = 1; i < length; i++) {
+    if(indexes[i] < indexes[i - 1]) return indexes.slice(0, length).sort((a, b) => a - b)
+  }
+  return copy || length !== indexes.length ? indexes.slice(0, length) : indexes
+}
+
+// Matching and ranking use normalized positions. Translate only on public
+// access, without storing an offset table per prepared target or snapshot row.
+function resultIndexes(result, copy, display) {
+  let indexes = sortedIndexes(result._indexes, copy)
+  if(result._original || !indexes.length) return indexes
+  let target = result.target
+  if(result._projection) return projectIndexes(target, indexes, result._projection, display)
+  if(!ignored.test(target)) return indexes
+  let skip = new RegExp(ignored, 'g')
+  let next = skip.exec(target)
+  let original = [], offset = 0
+  for(let index of indexes) {
+    while(next && next.index <= index + offset) {
+      offset++
+      next = skip.exec(target)
+    }
+    original.push(index + offset)
+  }
+  return original
+}
+
+// Spare target-only bit: never included in query flags or the snapshot row
+// filter. Retain just the mapping generation, and only on affected results.
+const PROJECT = 1 << 28
+const defaultRules = {}
+function projection(target, row) {
+  let flags = row === undefined ? target._bitflags : target._flags[row]
+  return flags & PROJECT ? target._rules || defaultRules : null
+}
+
+// Reordered marks, composition exclusions and partially composed syllables
+// may not align one-to-one with NFC. Canonical decomposition preserves the
+// order of identical components, so consume their source positions FIFO.
+function componentSources(target, start) {
+  let sources = new Map()
+  for(let char of target.slice(start)) {
+    for(let part of char.normalize('NFD')) {
+      if(!sources.has(part)) sources.set(part, [])
+      sources.get(part).push(start)
+    }
+    start += char.length
+  }
+  for(let queue of sources.values()) queue.reverse()
+  return sources
+}
+
+function projectIndexes(target, indexes, policy, display) {
+  let nfc = target.normalize()
+  let original = [], sources
+  let offset = 0, at = 0, match = 0
+  for(let char of nfc) {
+    let start = offset, end = start + char.length
+    if(!sources && nfc !== target && !target.startsWith(char, start)) {
+      let parts = char.normalize('NFD')
+      if(target.startsWith(parts, start)) end = start + parts.length
+      else sources = componentSources(target, start)
+    }
+    if(sources) {
+      start = Infinity
+      end = 0
+      for(let part of char.normalize('NFD')) {
+        let pos = sources.get(part).pop()
+        start = Math.min(start, pos)
+        end = Math.max(end, pos + (target.codePointAt(pos) > 0xffff ? 2 : 1))
+      }
+    }
+
+    // Consume every hit in an expansion together. Public indexes identify
+    // the source scalar; highlighting includes its entire composed span.
+    at += char.charCodeAt(0) < 128 && !policy.ascii ? 1 : remapCharacter(char, policy).length
+    if(indexes[match] < at) {
+      original.push(start)
+      if(display) {
+        for(let i = start + 1; i < end; i++) original.push(i)
+      } else if(target.codePointAt(start) > 0xffff) original.push(start + 1)
+      while(indexes[match] < at) match++
+      if(match === indexes.length) break
+    }
+    offset = end
+  }
+  return sources ? [...new Set(original)].sort((a, b) => a - b) : original
+}
+
+class Result {
+  constructor(target, obj = null, match, mapping = match?._projection) {
+    if(mapping) this._projection = mapping
+    this.target = target
+    this.obj = obj
+    this._score = match ? match._score : -INF
+    this._indexes = match ? captureIndexes(match._indexes) : []
+  }
+
+  get ['indexes']() { return resultIndexes(this, true) }
+  set ['indexes'](value) { this._original = true; this._indexes = value }
+  ['highlight'](open, close, threshold) { return highlight(this, open, close, threshold) }
+  get ['score']() { return normalizeScore(this._score) }
+}
+
+class KeysResult extends Array {
+  constructor(length, obj, score) {
+    super(length)
+    this.obj = obj
+    this._score = score
+  }
+
+  get ['score']() { return normalizeScore(this._score) }
+}
+
+function markBestKeyScore(result) {
+  let best = -INF
+  for(let i = 0; i < result.length; i++) if(result[i]._score > best) best = result[i]._score
+  for(let i = 0; i < result.length; i++) result[i]._bestKeyScore = best
+  return result
+}
+
+function captureKeysResult(matches, obj, score, partWinners) {
+  let result = new KeysResult(matches.length, obj, score)
+  for(let k = 0; k < matches.length; k++) {
+    let match = matches[k]
+    result[k] = match._score === -INF ? new Result('') : new Result(match.target, null, match)
+  }
+  if(partWinners) result._partWinners = true
+  return result
+}
+
+// Shared state and scratch buffers
 let INF = Infinity
 let SPACE_BIT = 1 << 27
-let noResults = []
-noResults.total = 0
+let asciiFlags = new Int32Array(128).fill(1 << 30)
+asciiFlags.fill(1 << 26, 48, 58)
+asciiFlags[32] = SPACE_BIT
+// Snapshot indexing reads the original case for word boundaries.
+for(let i = 0; i < 26; i++) asciiFlags[65 + i] = asciiFlags[97 + i] = 1 << i
 
 let targetCache = new Map(), searchCache = new Map()
+let arrayCache, simpleMatch, strictMatch, seen, seenAt, seenGeneration
+let partStarts, partials, spaceScores, partIndexes
+let winnerIndexes, winnerScores, winnerKeys, candidateBitOffsets
+let rules, remappings
+cleanup()
 
-let simpleMatch = [], strictMatch = []
-let seen = [], seenAt = []
-let changes = [], partials = [], spaceScores = []
-let partIndexes = [], winnerIndexes = [], winnerScores = [], winnerKeys = []
-let keyTargets = [], keyResults = []
-let candidateBitOffsets = []
-let seenGeneration = 0
-
-let remappings = {}
-let remapFrom = '\\"`‘’‚‛“”„‟«»‹›‐–—−⁄∕…øØłŁđĐðÐıħĦŧŦ'
-let remapTo   =  "/''''''''''''''----//.oOlLdDdDihHtT"
-for(let i = 0; i < remapFrom.length; i++) remappings[remapFrom[i]] = remapTo[i]
-let customAsciiRemappings = false
-
-let heap = createHeap()
-
-let noTarget = prepTarget('')
+let noTarget = new Result('')
+noTarget._bitflags = 0
 let prunedMatch = {}
 
 export default {single, go, highlight, score, remap, prepare, snapshot, cleanup}
