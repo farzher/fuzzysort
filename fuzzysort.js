@@ -407,7 +407,7 @@ function all(targets, options, snapshot) {
       results.push(new Result(snapshot._targets[i] ?? '', snapshot._objects?.[i]))
     } else {
       let target = getter ? getter(obj) : obj
-      if(target != null) results.push(new Result(targetText(target), key ? obj : null))
+      if(key || target != null) results.push(new Result(targetText(target), key ? obj : null))
     }
   }
   return results

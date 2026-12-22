@@ -221,6 +221,11 @@ async function tests() {
 
     var tmp = fuzzysort.go('', targets, {keys:['a']})
     assert(tmp[0].obj === targets[0], 'empty search with keys')
+
+    var targets = [{a:'A'}, {}, {a:'B'}]
+    var tmp = fuzzysort.go('', targets, {key:'a', limit:2})
+    assert(tmp.length === 2 && tmp.total === 3, 'empty search counts objects with missing keys')
+    assert(tmp[1].obj === targets[1] && tmp[1].target === '', 'empty search keeps a missing key in order')
   }
 
 
