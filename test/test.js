@@ -178,6 +178,22 @@ async function tests() {
   { // numbers should work
     var result = fuzzysort.single(5, 256)
     assert(!!result, 'numbers should work')
+    assert(fuzzysort.single(0, 0)?.target === '0', 'zero matches itself')
+
+    const items = [{id: 4}, {id: 0}, {id: null}, {id: NaN}]
+    for(const options of [{key: 'id'}, {keys: ['id']}]) {
+      const snapshot = fuzzysort.snapshot(items, options)
+      const raw = fuzzysort.go('0', items, options)
+      const indexed = fuzzysort.go(0, snapshot)
+      assert(raw.total === 1 && raw[0].obj === items[1], 'match a zero field')
+      assert(indexed.total === 1 && indexed[0].obj === items[1], 'search for zero in a snapshot')
+    }
+    assert(fuzzysort.go(0, [4, 0]).total === 1, 'zero is not an empty query')
+    const keys = ['id']
+    for(const rows of [fuzzysort.go('', items, {keys}), fuzzysort.go('', fuzzysort.snapshot(items, {keys}))]) {
+      assert(rows[1][0].target === '0', 'keep zero on empty search')
+      assert(rows[3][0].target === '', 'keep NaN empty on empty search')
+    }
   }
 
   { // Cannot read properties of undefined (reading '_score') https://github.com/farzher/fuzzysort/issues/130

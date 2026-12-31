@@ -1,5 +1,5 @@
 export function single(search, target) {
-  if(!search || !target) return null
+  if(isEmpty(search) || isEmpty(target)) return null
   let query = getQuery(search)
   if(!isPrepared(target)) target = getPrepared(target)
   if((query._bitflags & target._bitflags) !== query._bitflags) return null
@@ -14,7 +14,7 @@ export function go(search, targets, options) {
   if(!key && !keys && typeof firstTarget === 'object' && firstTarget !== null && !isPrepared(firstTarget)) {
     throw new Error('fuzzysort: key or keys is required when searching object targets')
   }
-  if(!search) return all(targets, options)
+  if(isEmpty(search)) return all(targets, options)
 
   let query = getQuery(search)
   if(keys) return goKeys(query, targets, options)
@@ -136,7 +136,7 @@ function goValues(query, targets, options, key, snapshot) {
       target = short && direct ? null : snapshot._at(i)
     } else {
       if(getter) target = getter(target)
-      if(!target) {
+      if(isEmpty(target)) {
         if(cache) cache[i] = undefined
         continue
       }
@@ -191,7 +191,7 @@ function goSnapshot(search, snapshot, options) {
   if(options?.key || options?.keys) throw new Error('fuzzysort: key/keys must be provided to snapshot(), not go()')
   snapshot._finish()
 
-  if(!search) return all(snapshot._objects ?? snapshot._targets, options, snapshot)
+  if(isEmpty(search)) return all(snapshot._objects ?? snapshot._targets, options, snapshot)
 
   let query = getQuery(search)
   let backtrack = snapshot._backtrack(query, options)
@@ -263,7 +263,7 @@ function goKeys(query, objects, options, snapshot) {
           target = cached && cached.target === target ? cached : cache[row + k] = getPrepared(target)
         } else {
           if(cache) cache[row + k] = undefined
-          if(!target) target = noTarget
+          if(isEmpty(target)) target = noTarget
           else if(!isPrepared(target)) target = getPrepared(target)
         }
         keyTargets[k] = target
@@ -400,7 +400,7 @@ function all(targets, options, snapshot) {
       let result = new KeysResult(width, obj, -INF)
       for(let k = width - 1; k >= 0; k--) {
         let value = snapshot ? snapshot._targets[i * width + k] : getters[k](obj)
-        result[k] = new Result(value ? targetText(value) : '')
+        result[k] = new Result(isEmpty(value) ? '' : targetText(value))
       }
       results.push(result)
     } else if(snapshot) {
@@ -919,7 +919,7 @@ class SnapshotTargets {
     for(let k = 0; k < keysLength; k++) {
       let value = mode === 0 ? obj : this._getters[k](obj)
       let row = mode === 2 ? i * keysLength + k : i
-      if(value) {
+      if(!isEmpty(value)) {
         let text = this._targets[row] = targetText(value)
         this._value._bitflags = 0
         let mapped = remapChars(text, this._rules, this._value)
@@ -1066,6 +1066,8 @@ class Prepared {
 }
 
 let isPrepared = value => typeof value === 'object' && typeof value?._bitflags === 'number'
+
+function isEmpty(value) { return !value && value !== 0 }
 
 function targetText(target) {
   if(typeof target === 'string') return target
